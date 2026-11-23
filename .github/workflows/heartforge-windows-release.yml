@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist-release
-          find . -path ./node_modules -prune -o -type f -name '*.exe' -newer package.json -print | grep -iv -e node_modules -e unpacked -e '/resources/' | tee found.txt
+          find apps/desktop -path '*/node_modules' -prune -o -type f -name 'heartforge-agent-*-win-x64*.exe' -print | tee found.txt
           while read -r f; do cp "$f" dist-release/; done < found.txt
           ls -la dist-release
           test -n "$(ls dist-release)"
