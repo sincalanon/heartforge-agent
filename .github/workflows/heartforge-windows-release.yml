@@ -1,0 +1,54 @@
+name: Heartforge · Windows x64 Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install
+        run: pnpm install --no-frozen-lockfile
+      - name: Unsigned packaging settings
+        shell: bash
+        run: |
+          cat > apps/desktop/.env.windows <<'ENV'
+          DSH_DESKTOP_APP_ID=com.deepseek.dsh
+          DSH_DESKTOP_AUTO_UPDATE_ENV=production
+          DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://download.deepseek.com
+          DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3
+          ENV
+      - name: Package (unsigned)
+        run: pnpm run package:desktop:win:x64:unsigned
+      - name: Collect installer
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          find . -path ./node_modules -prune -o -type f -name '*.exe' -newer package.json -print | grep -iv -e node_modules -e unpacked -e '/resources/' | tee found.txt
+          while read -r f; do cp "$f" dist-release/; done < found.txt
+          ls -la dist-release
+          test -n "$(ls dist-release)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heartforge-agent-win-x64
+          path: dist-release/*
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: Heartforge Agent ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          body: Heartforge Agent Windows x64 安装包（未签名）。本地 GGUF：pnpm gguf --models <模型文件夹>。
+          files: dist-release/*

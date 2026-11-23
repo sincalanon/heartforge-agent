@@ -1,0 +1,25 @@
+# Local GGUF models through an OpenAI-compatible server on this machine.
+#
+# Easiest: `pnpm gguf --models <folder>` scans the folder, starts the web UI
+# with every .gguf registered, and launches llama-server when you pick one.
+#
+# Manual alternative with this overlay:
+# 1. Start a server, for example:
+#      llama-server -m ./models/your-model-Q4_K_M.gguf --port 8080 --ctx-size 32768 --jinja
+# 2. Boot with:  pnpm dsh web --patch apps/cli/config/examples/local-gguf.yml
+# 3. Pick "local-model" under llama.cpp (GGUF) in the model selector.
+- id: llm-pi-ai
+  config:
+    providers:
+      local-llamacpp:
+        displayName: llama.cpp (GGUF)
+        api: openai-completions
+        baseURL: http://127.0.0.1:8080/v1
+        defaultContextWindow: 32768
+        defaultMaxTokens: 8192
+        models:
+          # llama-server answers to any model id.
+          - id: local-model
+            name: Local GGUF
+            contextWindow: 32768
+            maxTokens: 8192
