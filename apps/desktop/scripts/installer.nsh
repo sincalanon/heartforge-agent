@@ -207,6 +207,26 @@ ManifestDPIAware true
     Quit
   ${EndIf}
   !ifdef BUILD_UNINSTALLER
+    ${Else}
+      ; Heartforge: manual uninstall first closes the app (closing the window only hides it to the tray)
+      ; and every process started from the installation directory, so their files can be removed.
+      InitPluginsDir
+      File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
+      nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = [IO.Path]::GetFullPath('$INSTDIR').TrimEnd('\') + '\'; Get-Process | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue"`
+      Pop $R0
+      StrCpy $R1 0
+      ${Do}
+        System::Call '$PLUGINSDIR\window-frame.dll::InstallerFindProcess(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}") i.R0 ?c'
+        ${If} $R0 != 0
+          ${ExitDo}
+        ${EndIf}
+        Sleep 250
+        IntOp $R1 $R1 + 1
+        ${If} $R1 >= 40
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+      Sleep 500
     ${EndIf}
   !endif
 !macroend
