@@ -26,9 +26,10 @@ jobs:
         shell: bash
         run: |
           cat > apps/desktop/.env.windows <<'ENV'
-          DSH_DESKTOP_APP_ID=com.deepseek.dsh
+          DSH_DESKTOP_APP_ID=com.heartforge.agent
           DSH_DESKTOP_AUTO_UPDATE_ENV=production
           DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://download.deepseek.com
+          DSH_DESKTOP_MANDATORY_UPDATE_DISABLED=1
           DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3
           ENV
       - name: Package (unsigned)
