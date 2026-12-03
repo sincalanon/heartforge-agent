@@ -91,7 +91,8 @@
   display: block;
   overflow: visible;
   transform-origin: 50% 60%;
-  color: var(--dsw-alias-label-primary);
+  /* Heartforge red mark (same as the sidebar). */
+  color: #E8233F;
 }
 
 /* Hover swim: a slow continuous sway about the body center — the head
