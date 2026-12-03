@@ -310,6 +310,8 @@
 
 .brandMark {
   flex: none;
+  /* Heartforge: the mark wears the brand red instead of the label ink. */
+  color: #E8233F;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -412,6 +414,7 @@
 }
 
 .railMark {
+  color: #E8233F;
   display: inline-flex;
   align-items: center;
   justify-content: center;
