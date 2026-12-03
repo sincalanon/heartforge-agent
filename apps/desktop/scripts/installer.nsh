@@ -194,8 +194,10 @@ ManifestDPIAware true
   System::Call '$PLUGINSDIR\window-frame.dll::InstallerFindProcess(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}") i.R0 ?c'
   !ifndef BUILD_UNINSTALLER
     ; Heartforge: a manual install over a running copy (often only in the tray) closes it instead of refusing.
-    ${If} $R0 == 0
-    ${AndIfNot} ${isUpdated}
+    ; Runs even when the main window is gone: a leftover host or helper still locks files and
+    ; the copy then stops with "cannot open file for writing".
+    ${IfNot} ${isUpdated}
+    ${AndIf} ${FileExists} "$INSTDIR\*.*"
       !insertmacro HeartforgeStopInstallTree
       Sleep 500
       System::Call '$PLUGINSDIR\window-frame.dll::InstallerFindProcess(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}") i.R0 ?c'
