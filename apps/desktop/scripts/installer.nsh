@@ -3,6 +3,15 @@
 !include "FileFunc.nsh"
 !define INSTALLER_SOURCE_DIR "${__FILEDIR__}\..\installer"
 !define /ifndef INSTALLER_BUILD_DIR "${__FILEDIR__}\..\.desktop-build\targets\win-x64\installer-ui"
+!define HEARTFORGE_STOP_SCRIPT "${__FILEDIR__}\heartforge-stop.ps1"
+
+; Heartforge: stop every process started from $INSTDIR and the processes they started (host, terminals,
+; local llama-server), never the running installer or uninstaller itself. Needs $PLUGINSDIR.
+!macro HeartforgeStopInstallTree
+  File "/oname=$PLUGINSDIR\heartforge-stop.ps1" "${HEARTFORGE_STOP_SCRIPT}"
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\heartforge-stop.ps1" -InstallDir "$INSTDIR\."`
+  Pop $R0
+!macroend
 
 ManifestDPIAware true
 !ifndef BUILD_UNINSTALLER
@@ -183,6 +192,15 @@ ManifestDPIAware true
     File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
   !endif
   System::Call '$PLUGINSDIR\window-frame.dll::InstallerFindProcess(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}") i.R0 ?c'
+  !ifndef BUILD_UNINSTALLER
+    ; Heartforge: a manual install over a running copy (often only in the tray) closes it instead of refusing.
+    ${If} $R0 == 0
+    ${AndIfNot} ${isUpdated}
+      !insertmacro HeartforgeStopInstallTree
+      Sleep 500
+      System::Call '$PLUGINSDIR\window-frame.dll::InstallerFindProcess(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}") i.R0 ?c'
+    ${EndIf}
+  !endif
   ${If} $R0 == 0
     ${If} ${isUpdated}
       StrCpy $R1 0
@@ -212,8 +230,7 @@ ManifestDPIAware true
       ; and every process started from the installation directory, so their files can be removed.
       InitPluginsDir
       File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
-      nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = [IO.Path]::GetFullPath('$INSTDIR').TrimEnd('\') + '\'; Get-Process | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue"`
-      Pop $R0
+      !insertmacro HeartforgeStopInstallTree
       StrCpy $R1 0
       ${Do}
         System::Call '$PLUGINSDIR\window-frame.dll::InstallerFindProcess(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}") i.R0 ?c'

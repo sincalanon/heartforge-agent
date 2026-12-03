@@ -71,6 +71,7 @@ import { installDesktopShortcuts } from './keyboard.ts'
 import { DesktopUpdateOverlays } from './update-overlay.ts'
 import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { DesktopTray } from './tray.ts'
+import { LocalGgufService } from './heartforge-gguf.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
 
 let focusPrimaryWindow = (): void => {}
@@ -1313,12 +1314,32 @@ async function main(): Promise<void> {
     tray?.relabel()
   }
   refreshApplicationMenu()
+  // Heartforge: local GGUF endpoint (127.0.0.1:18080/v1). The app starts as usual; the models folder and
+  // llama-server are chosen later from the tray, and choosing a model in the app starts llama-server.
+  const localGguf = new LocalGgufService({
+    settingsPath: join(app.getPath('userData'), 'heartforge-gguf.json'),
+    chineseLabels: () => currentDesktopLocale().id === 'zh-CN',
+    chooseDirectory: async (title) => {
+      const picked = await dialog.showOpenDialog({ title, properties: ['openDirectory'] })
+      return picked.canceled ? undefined : picked.filePaths[0]
+    },
+    chooseFile: async (title) => {
+      const picked = await dialog.showOpenDialog({ title, properties: ['openFile'],
+        filters: process.platform === 'win32' ? [{ name: 'llama-server', extensions: ['exe'] }] : [] })
+      return picked.canceled ? undefined : picked.filePaths[0]
+    },
+    openPath: (path) => { void shell.openPath(path) },
+    changed: () => { tray?.relabel() },
+  })
+  localGguf.start()
+  app.on('will-quit', () => { localGguf.dispose() })
   const trayIconPath = development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico')
   if (process.platform === 'win32') {
     // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
     try {
       tray = new DesktopTray({ iconPath: trayIconPath, locale: currentDesktopLocale,
-        open: () => { focusPrimaryWindow() }, quit: () => { app.quit() } })
+        open: () => { focusPrimaryWindow() }, quit: () => { app.quit() },
+        extraItems: () => [{ type: 'separator' }, localGguf.menu()] })
     } catch (error) { console.warn('desktop tray: unavailable', error) }
   }
   const backgroundNotice = process.platform === 'win32'
