@@ -33,6 +33,9 @@ jobs:
           DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3
           ENV
       - name: Package (unsigned)
+        # Heartforge: the VS 2026 runner rejects C++17 WinRT coroutines (STL1011) in app-cast; upstream builds on self-hosted VS 2022.
+        env:
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
         run: pnpm run package:desktop:win:x64:unsigned
       - name: Collect installer
         shell: bash
