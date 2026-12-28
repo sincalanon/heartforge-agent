@@ -21,6 +21,9 @@
       "path": "../../core/agent-loop"
     },
     {
+      "path": "../../core/scope"
+    },
+    {
       "path": "../../llm/llm"
     },
     {
@@ -49,6 +52,9 @@
     },
     {
       "path": "../../session/working-directory"
+    },
+    {
+      "path": "../../context/working-directory-context"
     },
     {
       "path": "../../fs/fs-local"

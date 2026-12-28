@@ -33,20 +33,20 @@ describe.skipIf(!built)('built lib real load path (plain node)', () => {
     expect(result.stderr).toContain('subprocess control channel was not inherited')
   })
 
-  it.each(['per-call', 'vm-script'] as const)('runs TypeScript and bindings through published exports in %s mode', async (executionMode) => {
-    const program = 'const doubled: number = await tools.double({ n: 21 }); inspect("halfway", doubled); const structured = await tools.structured({}); inspect(structured); let failure; try { await tools.fail({}) } catch (error) { failure = { typed: error instanceof ToolCallError, name: error.name, toolName: error.toolName, message: error.message } }; const env = Object.keys((await import("node:process")).env); ' + (executionMode === 'per-call' ? 'return { doubled, structured, failure, env };' : '({ doubled, structured, failure, env })')
+  it('runs TypeScript and bindings through published exports', async () => {
+    const program = 'const doubled: number = await tools.double({ n: 21 }); inspect("halfway", doubled); const structured = await tools.structured({}); inspect(structured); let failure; try { await tools.fail({}) } catch (error) { failure = { typed: error instanceof ToolCallError, name: error.name, toolName: error.toolName, message: error.message } }; const env = Object.keys((await import("node:process")).env); ({ doubled, structured, failure, env })'
     const script = `
       const { Context } = await import('@deepseek-ai/cordis')
       const { NodePtcRuntime } = await import('@deepseek-ai/dsh-ptc-runtime-node')
       const { PtcInspectableValue } = await import('@deepseek-ai/dsh-ptc-runtime')
       const ctx = new Context()
-      for (const name of ['session-projection', 'fs-local', 'subprocess-local', 'sandbox-local']) {
+      for (const name of ['session-data-persisted', 'session-projection', 'fs-local', 'subprocess-local', 'sandbox-local']) {
         const plugin = await import('@deepseek-ai/dsh-' + name)
         await ctx.plugin(plugin.default, {})
       }
       const { default: SandboxPolicy } = await import('@deepseek-ai/dsh-sandbox-policy')
       await ctx.plugin(SandboxPolicy, { mode: 'read-only' })
-      await ctx.plugin(NodePtcRuntime, ${JSON.stringify({ executionMode })})
+      await ctx.plugin(NodePtcRuntime, {})
       const result = await ctx.ptcRuntime.run(ctx.ptcRuntime.resolve({
         program: ${JSON.stringify(program)},
         bindings: [{

@@ -6,7 +6,7 @@ Slots 是 Web Client 的类型化 React 组合系统。[`dsh-client-ui-slots`](.
 
 本文记录 slot 的所有权、组件输入、扩展 API 与当前层级。外围的启动、Remote、Client model 与 Conversation 数据通路见 [Web Client 架构](web-client.zh.md)。
 
-`plugins.bundle.config` 以 npm 包名为 key，提供 Bundle 详情配置。`plugins.bundle.activation` 在用户显式启用后渲染可选引导，由拥有者提供关闭引导和打开该 Bundle 详情的回调。`conversation.input.activity` 提供模型选择器与发送按钮之间的单个活动控件，可展开工具栏并在卸载时释放展开状态。
+`plugins.bundle.config` 以 npm 包名为 key，提供 Bundle 详情配置。root 作用域的列表 `plugins.bundle.settings` 在 Bundle 的**设置**页签中增加小节，位于 Bundle 自身设置之后、组件列表之前。各条目通过 `subject` 获取当前 Bundle，没有适用的设置时返回 `null`。`plugins.bundle.activation` 在用户显式启用后渲染可选引导，由拥有者提供关闭引导和打开该 Bundle 详情的回调。`conversation.input.activity` 提供模型选择器与发送按钮之间的单个活动控件，可展开工具栏并在卸载时释放展开状态。
 
 插件目录声明 `plugins.add.actions`，它是 root 作用域的 list，在添加插件菜单的安装项之后提供 `MenuItemButton` 行。owner 提供 `onDismiss()`，用于开始动作前关闭菜单。该 slot 遵循所属插件页面声明的生命周期。
 
@@ -86,7 +86,7 @@ Slot 声明固定两个相互独立的维度。
 | `hoc` | `[data-slot]`；各层转发子内容处的 `[data-slot-children]` | 最外面的适用层；没有适用层则写调用方。每个 `children` 出口标记**里面这份内容**的提供方：有下一层就是下一层，到了最内层就是最初的调用方。 |
 | Component Factory | `[data-slot-factory]`；已挂载的局部替换用 `[data-slot-factory-children]` | 本体由定义方提供，局部替换由调用方提供。默认局部组件没有独立的根。缺少定义时直接返回调用方的后备内容，没有 Factory 根。 |
 
-这些属性不增加 DOM 元素，也不赋予额外的渲染权限。[样式作用域的设计说明](../../.agents/notes/implemented/architecture/2026-11-23-slot-module-boundaries-for-css-scope.zh.md)举例说明了按钮如何在另一包的 Factory 中保留调用方的样式，以及 HOC 层如何转发 `children`。
+这些属性不增加 DOM 元素，也不赋予额外的渲染权限。
 
 <a id="list-item-roots"></a>
 
@@ -213,13 +213,19 @@ Factory: conversation.content [ConversationContent]
 ├─ conversation.session [ConversationSession / DefaultConversationViews]
 │  └─ conversation.view
 │     ├─ id=chat [ChatView]
-│     │  ├─ conversation.chat.text-interaction [list]
+│     │  ├─ conversation.chat.text-interaction [keyed]
+│     │  │  └─ key=quote [QuoteSelectionAction]
+│     │  │     └─ conversation.chat.selection-actions [list]
 │     │  ├─ conversation.chat.markdown.fence [hoc, keyed by fence language]
 │     │  ├─ conversation.chat.aside [SessionPanel]
 │     │  │  ├─ conversation.session.panel.section [list]
 │     │  │  │  └─ id=environment [EnvironmentSection]
 │     │  │  │     └─ conversation.session.panel.environment.row [list]
-│     │  │  └─ conversation.session.panel.section.actions [keyed]
+│     │  │  ├─ conversation.session.panel.section.actions [keyed]
+│     │  │  ├─ conversation.session.panel.activity.item.status [keyed, inline]
+│     │  │  ├─ conversation.session.panel.activity.item.details [keyed]
+│     │  │  ├─ conversation.session.panel.activity.item.content [keyed]
+│     │  │  └─ conversation.session.panel.activity.item.actions [keyed, inline]
 │     │  └─ conversation.chat.flow [ChatFlow]
 │     │     └─ conversation.chat.node [ChatNodeSeat dispatch]
 │     │        ├─ key=user [UserMessageNodeView]
@@ -251,6 +257,7 @@ Factory: conversation.content [ConversationContent]
 ├─ conversation.composer.bar [InputBar]
 │  ├─ conversation.input.attachments
 │  ├─ conversation.input.placeholder
+│  ├─ conversation.input.reference.icon
 │  ├─ conversation.input.permission
 │  ├─ conversation.input.plan
 │  ├─ conversation.input.model
@@ -265,8 +272,11 @@ Factory: conversation.content [ConversationContent]
 ├─ conversation.hero.frame [hoc]
 │  └─ id=pixel-whale [PixelWhale]
 ├─ conversation.hero.brand.mark
+├─ conversation.hero.headline [hoc]
+│  └─ id=account-greeting [HeroGreeting]
 ├─ conversation.hero.workspace
 │  └─ conversation.hero.workspace.directoryFlow
+├─ conversation.hero.workspace.mark [list, inline]
 ├─ conversation.hero.agentPreset
 └─ conversation.hero.options
 

@@ -96,8 +96,6 @@ describe.skipIf(MODE === 'record')('web snapshot: Official native subagent bundl
     } }]))
     scaffold = await launchWebScaffold({
       developerTools: true, profile: { packages: [{ dir: PACKAGE }] },
-      // The recorded program is an async function body.
-      ptcExecutionMode: 'per-call',
       extraOverlayPath: [fileURLToPath(new URL('./pin-browse-picker.overlay.yml', import.meta.url)), overlay],
       replayFixture: FIXTURE, compareReplaySession: true,
     })
@@ -181,7 +179,7 @@ describe.skipIf(MODE === 'record')('web snapshot: Official native subagent bundl
 
   it.skipIf(MODE !== 'replay')('keeps the owned fixture artifacts closed', async () => {
     await assertFixtureInventory(DIR, [
-      'session.v4.jsonl', 'system-prompt.expected.md', 'tool-schemas.expected.json', 'ui.expected.md', 'workspace.expected',
+      'session.v4.jsonl', 'system-prompt.expected.md', 'ui.expected.md', 'workspace.expected',
     ])
   })
 })

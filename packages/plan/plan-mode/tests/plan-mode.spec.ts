@@ -185,12 +185,10 @@ function registerNamedTools(ctx: Context, names: string[]): void {
 
 /** Assert the mapped PTC mode SDK includes the active plan exit binding and test tools. */
 function expectPlanPtcSdkBindings(sdk: string): void {
-  expect(sdk).toContain('interface ToolArgsMap {')
-  expect(sdk).toContain('read: Record<string, JsonValue>;')
-  expect(sdk).toContain('write: Record<string, JsonValue>;')
-  expect(sdk).toContain('interface ToolOutputMap {')
-  expect(sdk).toContain('exit_plan_mode: {\n    approved: boolean;\n  };')
-  expect(sdk).toContain('[K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;')
+  expect(sdk).toContain('tools.read: (args: Record<string, JsonValue>) => Promise<')
+  expect(sdk).toContain('tools.write: (args: Record<string, JsonValue>) => Promise<')
+  expect(sdk).toContain('tools.exit_plan_mode: (args: {')
+  expect(sdk).toContain('=> Promise<{\n  approved: boolean;\n}>')
 }
 
 let callCounter = 0
@@ -879,7 +877,7 @@ describe('exit_plan_mode', () => {
     const ctx = await setup()
     const exit = ctx.tools.get(EXIT_PLAN_MODE)
     expect(exit).toBeDefined()
-    expect(exit?.environment).toBe('independent')
+    expect(exit?.host).toBe('independent')
     const exec: ToolRunContext = {
       callId: brandString<ToolCallId>('direct-exit'), rootCallId: brandString<ToolCallId>('direct-exit'), name: EXIT_PLAN_MODE,
       arguments: { plan: '# P' }, token: Symbol('direct-exit') as ToolExecutionToken, signal: testToolSignal,

@@ -1,7 +1,7 @@
 /** Empty prompt admission over the real AgentLoop and the Session Remote owner. */
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { expect, it, onTestFinished } from 'vitest'
@@ -14,12 +14,12 @@ async function setup() {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   const fail = (): never => { throw new LlmError('busy', 'SERVER') }
   const adapter = new MockAdapter([fail, fail, textResponse('done')])
   ctx.effect(() => ctx.llm.registerAdapter(['mock'], adapter))
   const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'mock', model: 'mock' }), cwd: '/workspace' })
-  const agent = await ctx.agentLoop.create(brandString<SessionId>('empty-prompt'), { provider: 'mock', model: 'mock' })
+  const agent = await createTestAgent(ctx, brandString<SessionId>('empty-prompt'), { provider: 'mock', model: 'mock' })
   const request = (id: string, mode: SessionPromptRequest['mode'] = 'queue'): SessionPromptRequest => ({
     sessionId: agent.id, requestId: id as SessionRequestId, content: [], mode,
   })
@@ -93,7 +93,7 @@ it('consumes injected context with the empty prompt', async () => {
   expect(JSON.stringify(adapter.requests[1]!.messages)).toContain('approval context')
   expect(adapter.requests[1]!.model).toBe('changed')
   expect(agent.inbox.nextStep).toHaveLength(0)
-  expect(ctx.sessionProjections.snapshot(agent.session).values.conversationContinuation).not.toBeNull()
+  expect(ctx.sessionProjections.getProjections(agent.session).values.conversationContinuation).not.toBeNull()
 })
 
 it('deduplicates empty continuation after claim and before user-message admission', async () => {

@@ -16,18 +16,12 @@ import type { ToolCandidate, ToolSource } from './entries.ts'
 import type { ToolStep } from './step.ts'
 import { ToolExecutionPipeline } from './pipeline.ts'
 import { executeToolBatch } from './batch.ts'
+import './types.ts'
 
 declare module '@deepseek-ai/dsh-system-prompt' {
   interface AssembleContext {
     /** Model step whose declared entries the assembly lists; absent when inspecting the root's current entries. */
     toolStep?: ToolStep
-  }
-}
-
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    /** Tool availability changes supplied by the tool registry. */
-    'tool-registry': { kind: 'tool-registry' }
   }
 }
 
@@ -124,8 +118,8 @@ export class ToolsService extends Service implements ToolRegistry {
   private readonly roots = new WeakMap<object, RootSelection>()
   /** The `roots` key of the unscoped selection, which serves every scope without its own. */
   private readonly unscoped = {}
-  /** Environment registries by scope key, keyed like `roots`. */
-  private readonly environments = new WeakMap<object, ToolRegistry>()
+  /** Host registries by scope key, keyed like `roots`. */
+  private readonly hosts = new WeakMap<object, ToolRegistry>()
   private readonly guards = new ScopedLayers(() => new GuardLayer(), () => {})
   private viewing = false
   /** Whether `ctx.tools` is calling into a root, which must not read `ctx.tools`. */
@@ -136,7 +130,7 @@ export class ToolsService extends Service implements ToolRegistry {
   private readonly guidanceTools = new Map<string, ToolDefinition[]>()
   /** The registrations each scope sees, which every selected root includes. */
   private readonly registrations: ToolSource = {
-    get: (name, scope) => this.registered(name, scope),
+    get: (name, scope) => this.getRegistration(name, scope),
     getAll: scope => listToolCandidates(this.visible(scope)),
   }
 
@@ -206,7 +200,7 @@ export class ToolsService extends Service implements ToolRegistry {
    * @throws ToolCompositionError when the deciding scope offers several definitions under one of the names.
    */
   private guidanceText(tools: readonly ToolDefinition[], guidance: ToolGuidance, context: AssembleContext): string {
-    const available = new Set(tools.filter(tool => this.registered(tool.name, context.scope) === tool).map(tool => tool.name))
+    const available = new Set(tools.filter(tool => this.getRegistration(tool.name, context.scope) === tool).map(tool => tool.name))
     if (available.size === 0) return ''
     return typeof guidance.text === 'string' ? guidance.text : guidance.text([...available].sort())
   }
@@ -337,14 +331,17 @@ export class ToolsService extends Service implements ToolRegistry {
   }
 
   /**
-   * Resolve one registration as a scope sees it: nearer contributions shadow
-   * farther ones, and a restricted inherited tool reads as absent.
-   * @param name - the tool name as registered or included.
-   * @param scope - the viewing scope (the agent); omitted selects the unscoped view.
+   * Resolve one visible registration as a scope sees it, without going through
+   * the selected root. Nearer contributions shadow farther ones, and a
+   * restricted inherited tool reads as absent. A tool that confines another
+   * reads the definition it will shadow here: a PTC root binds registrations
+   * in programs without offering them as root entries.
+   * @param name - the registered or included tool name.
+   * @param scope - the viewing Agent or preset; omitted selects the unscoped view.
    * @returns the registration the scope resolves, or undefined when none is visible.
-   * @throws ToolCompositionError when the deciding scope offers several definitions.
+   * @throws ToolCompositionError when the deciding scope offers several definitions for the name.
    */
-  private registered(name: string, scope: ScopeKey | undefined): ToolDefinition | undefined {
+  getRegistration(name: string, scope?: ScopeKey): ToolDefinition | undefined {
     return resolveToolCandidate(name, this.read(() => {
       const layers = this.layers.chainLayers(scope)
       const own = this.layers.peek(scope)
@@ -485,34 +482,34 @@ export class ToolsService extends Service implements ToolRegistry {
   }
 
   /**
-   * The registry that answers a scope's lookups: the nearest environment
+   * The registry that answers a scope's lookups: the nearest host
    * registry, which reads the scope's root, else the root itself.
    * @param scope - Agent or preset scope; omitted reads only the unscoped selections.
    * @throws ToolRegistryUnavailableError when the scope's root is missing or unloaded.
    */
   private selectRoot(scope?: ScopeKey): ToolSource {
     const root = this.selectBaseRoot(scope)
-    return [...scopeChainOf(scope), this.unscoped].map(key => this.environments.get(key)).find(found => found !== undefined) ?? root
+    return [...scopeChainOf(scope), this.unscoped].map(key => this.hosts.get(key)).find(found => found !== undefined) ?? root
   }
 
   /**
-   * Select the environment registry for the calling scope and the scopes
+   * Select the execution host registry for the calling scope and the scopes
    * below it without their own. `ctx.tools` includes the root each viewing
    * scope selects in it, resolved at every query, so it stays above any root
    * the scope selects, including one that loads later or reloads; lookups,
    * declarations, and calls then go through it. It offers the root's entries
-   * in execution environments, such as copies with `resolveEnvironment` whose
+   * on execution hosts, such as copies with `resolveHost` whose
    * `origin` names the root's definition, and must not read `ctx.tools`.
    * Selecting or removing it emits `tools/change`.
-   * @param registry - the environment registry; its `include()` receives, once, a view of the root each scope selects.
+   * @param registry - the execution host registry; its `include()` receives, once, a view of the root each scope selects.
    * @returns the effect disposer that removes the registry and its inclusion.
-   * @throws Error when the calling scope already has an environment registry.
+   * @throws Error when the calling scope already has a host registry.
    * @throws ToolCompositionError when the registry reads `ctx.tools` or offers conflicting entries for the calling scope's root.
    */
-  setEnvironments(registry: ToolRegistry): () => void {
+  setHosts(registry: ToolRegistry): () => void {
     const scope = scopeOf(this.ctx)
     const key = scope ?? this.unscoped
-    if (this.environments.has(key)) throw new Error('Only one tool environment registry may be set in each scope')
+    if (this.hosts.has(key)) throw new Error('Only one tool host registry may be set in each scope')
     // oxlint-disable-next-line typescript/no-misused-promises -- synchronous cleanup; preserve the Cordis disposer identity
     return this.ctx.effect(function* (this: ToolsService) {
       // Each lookup resolves the requesting scope's current root, so a root that loads later or reloads is seen.
@@ -520,9 +517,9 @@ export class ToolsService extends Service implements ToolRegistry {
         get: (name, viewer) => this.selectBaseRoot(viewer).get(name, viewer),
         getAll: viewer => this.selectBaseRoot(viewer).getAll(viewer),
       }))
-      this.environments.set(key, registry)
+      this.hosts.set(key, registry)
       yield () => {
-        this.environments.delete(key)
+        this.hosts.delete(key)
         removeInclusion()
         this.notifyChange()
       }
@@ -530,7 +527,7 @@ export class ToolsService extends Service implements ToolRegistry {
       // A registry that cannot offer the root's entries fails here instead of at the first model step.
       if (record?.registry !== undefined) this.callRoot(() => resolveToolList(registry.getAll(scope)))
       this.notifyChange()
-    }.bind(this), 'tools.setEnvironments()')
+    }.bind(this), 'tools.setHosts()')
   }
 
   /**
@@ -563,7 +560,7 @@ export class ToolsService extends Service implements ToolRegistry {
       reject: (exec) => {
         // Only a registered tool the root does not offer directly, such as a program binding, is refused.
         if (this.callRoot(() => root.get(exec.name, exec.agent)) !== undefined) return undefined
-        if (this.registered(exec.name, exec.agent) === undefined) return undefined
+        if (this.getRegistration(exec.name, exec.agent) === undefined) return undefined
         // A step's declarations count only while the batch's root still offers them,
         // so a root replaced during the step cannot name the refused tool.
         const callable = exec.toolStep === undefined

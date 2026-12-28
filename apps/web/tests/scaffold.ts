@@ -1,5 +1,4 @@
-// Shared scaffold for the keyless browser e2e lane (Agent Note:
-// .agents/notes/implemented/testing/2026-07-24-web-gui-browser-e2e-lane.md).
+// Shared scaffold for the keyless browser e2e lane (apps/web/tests/README.md).
 // Boots the REAL web composition — the dsh-base and dsh-web-app bundle
 // patches over the empty profile root through the vendored Loader (the same
 // layer stack the profile boot composes), patched the
@@ -16,8 +15,8 @@
 // second yml): temp persistenceRoot; host-level skill roots confined to the
 // temp workspace while project skill discovery remains real; agent-instructions
 // disabled (recorded fixtures must not embed this repo's AGENTS.md);
-// session-title-llm disabled (its fire-and-forget title call would race the
-// loop for the session's replay cursor); webserver pinned to port 0 with the
+// session-title-llm disabled by default to avoid competing for the replay
+// cursor with the main loop; webserver pinned to port 0 with the
 // built dist; ordinary keyless modes disable both direct adapters and fill the open
 // llm seam post-boot with installLlmReplay on the settled root ctx
 // (the plugin-row path discards the ReplayHandle; the direct install keeps
@@ -58,12 +57,13 @@ import {
   type NormalizeContext,
 } from '@deepseek-ai/dsh-session-snapshot'
 import type { Profile, ProfileContext } from '@deepseek-ai/dsh-app-boot'
-import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { dshHomePath, dshPath } from '@deepseek-ai/dsh-home-paths'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type {
   LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, RetryPolicyConfig, StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { ReplayHandle, ReplayProviderConfig } from '@deepseek-ai/dsh-llm-replay'
+import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import {
   installLlmReplay,
   parseSessionLog,
@@ -79,6 +79,9 @@ import {
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import type {} from '@deepseek-ai/dsh-session-data'
+import type {} from '@deepseek-ai/dsh-session-projection-cache'
+import { Session as StoreSession } from '@deepseek-ai/dsh-session-store'
 import type { WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 // Empty type imports carry the webApp/agents Context merges.
 import type {} from '@deepseek-ai/dsh-web-app'
@@ -119,13 +122,23 @@ export const WELCOME_NOTICE_VERSION = '2026-09-28.1'
 export const WELCOME_NOTICE_COPY = {
   zh: {
     title: '预览版说明',
-    body: 'Heartforge Agent 目前的 0.2 版本仍处于预览阶段，还有许多地方需要持续改进和打磨，希望听取广大开发者和用户的反馈建议。现在，新的桌面端面向广泛用户，开发者相关的进阶功能可在配置中开启使用。预计 Heartforge Agent 的产品功能以及插件 API 都会继续快速迭代、持续演化，并逐渐趋于稳定。\n\n我们期待与全球用户和开发者一起，在开源、可复用、可组合的基础设施之上，共同探索智能上限。欢迎大家用 Heartforge Agent 将想法变成现实，与社区一起丰富插件生态。',
+    body: 'Heartforge Agent 目前的版本仍处于预览阶段，还有许多地方需要持续改进和打磨，希望听取广大开发者和用户的反馈建议。现在，新的桌面端面向广泛用户，开发者相关的进阶功能可在配置中开启使用。预计 Heartforge Agent 的产品功能以及插件 API 都会继续快速迭代、持续演化，并逐渐趋于稳定。\n\n我们期待与全球用户和开发者一起，在开源、可复用、可组合的基础设施之上，共同探索智能上限。欢迎大家用 Heartforge Agent 将想法变成现实，与社区一起丰富插件生态。',
     continueLabel: '继续',
   },
 } as const
 
 /** Snapshot mode for the lane, from $DSH_SNAPSHOT (same vocabulary as the other snapshot suites). */
 export type WebSnapshotMode = 'replay' | 'record' | 'refresh'
+
+/**
+ * Read the directory new Sessions of a Workspace start in: the main directory of its default environment.
+ * @param scaffold - the launched Web scaffold.
+ * @param workspace - a Workspace of the scaffold's registry.
+ * @returns the physical absolute path.
+ */
+export function workspaceMainDirectory(scaffold: Pick<WebScaffold, 'ctx'>, workspace: Workspace): string {
+  return scaffold.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)
+}
 
 /**
  * Resolve and validate the lane's snapshot mode.
@@ -310,6 +323,15 @@ export interface LaunchOptions {
   developerTools?: boolean
   /** Enable the real Open In rows with deterministic launch-environment facts. */
   openInAppEnvironment?: LaunchEnvironmentSnapshot
+  /**
+   * Keep native computer use at its shipped default. The shipped default
+   * enables it on macOS and Windows, so ordinary scenarios pin the `ui-cua`
+   * switch off as a deployment default, which a scenario's own settings write
+   * still overrides.
+   */
+  computerUse?: true
+  /** Keep the first-prompt title provider for plugin settings scenarios that issue no model calls. */
+  keepSessionTitle?: true
   /** Keep the shipped personalized recommendation rows, whose two card skills enter the model-visible skill catalog. */
   actionCards?: true
   /** Compare the replayed root Session; `read-only` also forbids refresh writes to a borrowed fixture. */
@@ -418,8 +440,6 @@ export interface LaunchOptions {
     /** Credential reference of both sections. */
     apiKeyEnv: string
   }
-  /** Node PTC execution mode for recordings whose programs use another syntax than the provider default. */
-  ptcExecutionMode?: 'per-call' | 'persistent-in-memory' | 'vm-script'
   /** Preset selection default and additional declarative definitions for this scenario. */
   agentPresets?: {
     default: string
@@ -589,6 +609,24 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     surfaceContext?: boolean
   } | undefined
   const surfaceContext = webRuntimeConfig?.surfaceContext !== false
+  // Fixture sessions must never leave the process: the shipped row defaults
+  // to the production OTLP endpoint (or whatever DSH_TELEMETRY_OTLP_URL
+  // names in the ambient environment). A scenario with a local collector
+  // preserves the shipped disabled setting instead of overriding it.
+  let telemetryPatch: PatchOptions
+  if (options.telemetryUrl === undefined) {
+    telemetryPatch = { id: 'session-telemetry-otel', disabled: true }
+  } else {
+    const telemetryConfig = {
+      mode: options.telemetryMode ?? 'FEEDBACK_ONLY',
+      exporter: { url: options.telemetryUrl },
+      ...(options.telemetryScheduledDelayMillis === undefined ? {} : {
+        processor: { scheduledDelayMillis: options.telemetryScheduledDelayMillis },
+      }),
+      shutdownTimeoutMillis: 1_000,
+    }
+    telemetryPatch = { id: 'session-telemetry-otel', config: telemetryConfig }
+  }
   // The scaffold's own overrides, above every bundle layer like `--patch` overlays.
   const overlayPatches: PatchOptions[] = [
     // Without HMR the profile applies configuration changes at its next start.
@@ -601,11 +639,20 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     ...extraOverlayPatches,
     { id: 'agent-preset-registry', config: { default: 'standard' } },
     { id: 'session-persistence-jsonl', config: { root: persistenceRoot } },
-    // Content search is enabled here although the shipped bundles default it
-    // off (`openAt: never`, pinned by apps/cli/tests/lazy-search-startup):
-    // the seeded-session scenarios navigate by content search, and these e2e
-    // runs are the assembled coverage for the opt-in search path.
-    { id: 'session-query-sqlite', config: { path: ':memory:', openAt: 'first-search' } },
+    // Seeded Sessions are written outside the Host, so the search index lists stored Sessions at the
+    // first query instead of at startup. Keep the usual refresh interval: zero starts another listing
+    // on every retry, so even a settled fixture keeps reporting partial coverage. The first query reads up to
+    // `buildSessions` of them in one slice within the wait; a scenario stores fewer, so every search
+    // answers from the complete index.
+    {
+      id: 'session-search-sqlite',
+      config: {
+        indexPath: join(harnessHome, 'cache', 'session-search', 'index.sqlite'),
+        warmup: false,
+        queryWaitMs: 60_000,
+        buildSessions: 64,
+      },
+    },
     // storage-json's yml root is anchored to the real $DSH_HOME; pin the row
     // to an absolute temp root (removed with the workspace at close) so tests
     // never write the user's harness home.
@@ -629,25 +676,8 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     // value into session.cwd — chdir below anchors all three to the temp
     // workspace, keeping the composition untouched.
     { id: 'agent-instructions', disabled: true },
-    { id: 'session-title-llm', disabled: true },
-    // Fixture sessions must never leave the process: the shipped row defaults
-    // to the production OTLP endpoint (or whatever DSH_TELEMETRY_OTLP_URL
-    // names in the ambient environment). A scenario with a local collector
-    // preserves the shipped disabled setting instead of overriding it.
-    options.telemetryUrl === undefined
-      ? { id: 'session-telemetry-otel', disabled: true }
-      : {
-        id: 'session-telemetry-otel',
-        config: {
-          mode: options.telemetryMode ?? 'FEEDBACK_ONLY',
-          exporter: { url: options.telemetryUrl },
-          ...(options.telemetryScheduledDelayMillis === undefined ? {} : {
-            processor: { scheduledDelayMillis: options.telemetryScheduledDelayMillis },
-          }),
-          shutdownTimeoutMillis: 1_000,
-          recordFormat: 'per-batch',
-        },
-      },
+    ...options.keepSessionTitle ? [] : [{ id: 'session-title-llm', disabled: true }],
+    telemetryPatch,
     // Use an ephemeral port while preserving the shipped compression policy;
     // a patch replaces the row's complete config.
     {
@@ -684,7 +714,10 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     // Open In scenario supplies launch facts that suppress every native probe.
     { id: 'open-in-app', disabled: options.openInAppEnvironment === undefined },
     { id: 'ui-open-in-app', disabled: options.openInAppEnvironment === undefined },
-    ...options.ptcExecutionMode === undefined ? [] : [{ id: 'ptc-runtime', config: { executionMode: options.ptcExecutionMode } }],
+    // Native computer use is on by default on macOS and Windows, where it adds
+    // the `cua` or `cua_run_code` tools and a system-prompt section; pin it off
+    // so shipped catalogs and goldens stay platform-independent.
+    ...options.computerUse === true ? [] : [{ id: 'ui-cua', config: { enabled: false } }],
     // Ordinary scenarios exclude the card skills, so their requests omit two catalog entries that shipped Standard requests carry.
     ...['action-cards', 'client-ui-action-cards', 'creation-recommendations', 'client-ui-creation-recommendations',
       'plugin-recommendations', 'client-ui-plugin-recommendations'].map(id => ({ id, disabled: options.actionCards !== true })),
@@ -717,7 +750,8 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
   // Live fields use a shared deployment layer; process-specific ports and roots stay in CLI overlays.
   const formEntries = new Set(['agent-default-model', 'agent-preset-registry', 'llm-deepseek', 'llm-pi-ai',
     'web', 'web-search-deepseek', 'web-deepseek-api', 'agent-loop', 'subagent', 'bash-sandbox', 'pwsh-sandbox',
-    'session-log-deepseek', 'ui-theme', 'locale', 'ui-chat', 'ui-conversation', 'ui-settings', 'ui-settings-general', 'permission'])
+    'session-log-deepseek', 'ui-theme', 'locale', 'ui-chat', 'ui-conversation', 'ui-settings', 'ui-settings-general', 'permission',
+    'ui-cua'])
   const formDefaults: PatchOptions[] = []
   const processOverlays = overlayPatches.map((patch) => {
     if (patch.id === undefined || !formEntries.has(patch.id) || patch.config === undefined) return patch
@@ -820,8 +854,9 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
       ctx.provide('appReady', { onReady: (listener) => { listener(); return () => {} } })
       ctx.provide('profileContext', profileContext)
     }
-    // This direct Loader harness supplies the same root-path capability as app-boot.
+    // This direct Loader harness supplies the same root-path capabilities as app-boot.
     ctx.provide('dshHomePath', dshHomePath)
+    ctx.provide('dshPath', dshPath)
     // A host with no command line still provides one: the web bundle's startup
     // row releases the rows waiting on it, and with no arguments each starts on
     // the values this scaffold composed above. An exit request can only come
@@ -1103,6 +1138,18 @@ function isTimeContextReading(value: unknown): boolean {
   return record.type === 'user/message' && record.data?.source?.kind === 'time-context'
 }
 
+/** Replace the date, weekday, and Host language a latest-reminder line carries; the empty location and platform stay. */
+function tokenizeLatestReminder(text: string): string {
+  return text.replace(/\d{4}-\d{2}-\d{2},[^,\n]+,,Web,[^,\n]+/, '{{reminderDate}},{{reminderWeekday}},,Web,{{reminderLanguage}}')
+}
+
+/** Whether one parsed Session record is a durable latest-reminder line. */
+function isLatestReminder(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false
+  const record = value as { type?: unknown; data?: { source?: { kind?: unknown } } }
+  return record.type === 'user/message' && record.data?.source?.kind === 'latest-reminder'
+}
+
 /** Tokenize the browser timezone carried by user message sources. */
 function normalizeClientTimeZones(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(item => normalizeClientTimeZones(item))
@@ -1203,6 +1250,9 @@ export function normalizeWebSessionVolatiles(log: string, workspaceCwd?: string,
     if (isTimeContextReading(record)) {
       record = mapJsonStringValues(record, tokenizeTimeContextReading) as typeof record
     }
+    if (isLatestReminder(record)) {
+      record = mapJsonStringValues(record, tokenizeLatestReminder) as typeof record
+    }
     return JSON.stringify(record)
   }).join('\n')
 }
@@ -1283,15 +1333,40 @@ async function assertReplaySession(
     .split(webUrl).join('{{webUrl}}')
   const prompts = normalizedSystemPrompts(actual, actualContext).map(normalizePrompt)
   const schemas = normalizedToolSchemas(actual, actualContext)
-  const promptPath = join(fixtureDir, 'system-prompt.expected.md')
-  const schemaPath = join(fixtureDir, 'tool-schemas.expected.json')
+  const promptSidecar = resolveWebSidecar(fixtureDir, manifest.header.systemPromptSource, 'system-prompt.expected.md')
+  const schemaSidecar = resolveWebSidecar(fixtureDir, manifest.header.toolSchemasSource, 'tool-schemas.expected.json')
   const promptSnapshot = formatSystemPromptSnapshot(prompts[0] as string, prompts.slice(1))
   const schemaSnapshot = formatToolSchemasSnapshot(schemas[0] as unknown[], schemas.slice(1))
   if (mode === 'refresh') {
-    await Promise.all([writeFile(promptPath, promptSnapshot), writeFile(schemaPath, schemaSnapshot)])
+    const writes: Promise<void>[] = []
+    if (promptSidecar.owned) writes.push(writeFile(promptSidecar.path, promptSnapshot))
+    if (schemaSidecar.owned) writes.push(writeFile(schemaSidecar.path, schemaSnapshot))
+    await Promise.all(writes)
   }
-  expect(promptSnapshot, `${fixturePath}: system-prompt pin`).toBe(await readFile(promptPath, 'utf8'))
-  expect(schemaSnapshot, `${fixturePath}: tool-schema pin`).toBe(await readFile(schemaPath, 'utf8'))
+  expect(promptSnapshot, `${fixturePath}: system-prompt pin`).toBe(await readFile(promptSidecar.path, 'utf8'))
+  expect(schemaSnapshot, `${fixturePath}: tool-schema pin`).toBe(await readFile(schemaSidecar.path, 'utf8'))
+}
+
+const SNAPSHOTS_ROOT = join(REPO_ROOT, 'snapshots')
+
+/**
+ * Resolve a pinned scenario's prompt or tool-schema sidecar, following an optional manifest
+ * source (single-segment same-suite name or `<suite>/<scenario>` cross-suite key).
+ * @param fixtureDir - scenario directory owning `snapshot.yml`.
+ * @param source - optional `header.systemPromptSource` or `header.toolSchemasSource`.
+ * @param filename - sidecar filename (`system-prompt.expected.md` or `tool-schemas.expected.json`).
+ * @returns absolute sidecar path and whether this scenario owns the sidecar directly.
+ */
+export function resolveWebSidecar(
+  fixtureDir: string,
+  source: string | undefined,
+  filename: 'system-prompt.expected.md' | 'tool-schemas.expected.json',
+): { path: string; owned: boolean } {
+  if (source === undefined) return { path: join(fixtureDir, filename), owned: true }
+  const targetDir = source.includes('/')
+    ? join(SNAPSHOTS_ROOT, source)
+    : join(dirname(fixtureDir), source)
+  return { path: join(targetDir, filename), owned: false }
 }
 
 /**
@@ -1477,6 +1552,26 @@ function seedStreamEnd(
 }
 
 /**
+ * Fold a Session stored under the scaffold's persistence root over its whole
+ * log and write its projection checkpoint, as the host does for a Session it
+ * ran; the cache row lands durably before this resolves and the write handle
+ * is released again.
+ * @param scaffold - the target scaffold.
+ * @param id - the stored session id.
+ */
+export async function foldStoredSession(scaffold: WebScaffold, id: SessionId): Promise<void> {
+  const data = await scaffold.ctx.sessionData.open(id, { mode: 'write' })
+  try {
+    const session = StoreSession.fromData(data, { mode: 'restore' })
+    // Construction appended the resume marker in memory; store it so the checkpoint rows end with the stored log.
+    await data.flush()
+    await scaffold.ctx.sessionProjectionCache.write(session)
+  } finally {
+    await data.close()
+  }
+}
+
+/**
  * Seed a recorded session fixture into the scaffold's persistence root
  * through the real Session and JSONL APIs.
  * @param scaffold - the target scaffold.
@@ -1600,10 +1695,10 @@ export async function readPersistedEvents(scaffold: WebScaffold, id: SessionId):
  * fresh row reads `now`, an older one does not), so collapsing the vocabulary
  * everywhere would delete that assertion. A region whose rows are dated from
  * live wall-clock state asks for it instead. Anchored on an aria label's
- * closing quote, where the bucket is always last.
+ * closing quote or line end, where the bucket is always last.
  */
 const ARIA_AGE =
-  /(?:now|\d+min|\d+h|\d+d|\d+mo|\d+y|刚刚|\d+分钟|\d+小时|\d+天|\d+个月|\d+年)(?=")/g
+  /(?:\b(?:now|\d+min|\d+m ago|\d+h(?: ago)?|\d+d(?: ago)?|\d+mo(?: ago)?|\d+y(?: ago)?)|刚刚|\d+分钟前?|\d+小时前?|\d+天前?|\d+个月前?|\d+年前?)(?="|$)/gm
 
 function normalizeAria(snapshot: string, workspaceCwd: string, age: boolean): string {
   // The session heading renders the workspace's basename, not the full
@@ -1645,20 +1740,27 @@ function normalizeAria(snapshot: string, workspaceCwd: string, age: boolean): st
  * @param page - the page under test.
  * @param selector - the region locator selector.
  * @param workspaceCwd - normalization input.
- * @param options - `normalizeAge` collapses relative-time buckets to `{{age}}`
- *   for a region whose rows are dated from live wall-clock state;
+ * @param options - `fixedTime` verifies the browser's fixed epoch milliseconds.
+ *   `normalizeAge` tokenizes compact row ages from live fixtures;
  *   `replacements` tokenizes scenario-owned values before generic normalization.
  * @returns the stable normalized snapshot.
+ * @throws If the browser clock does not match `fixedTime`, or the region contains
+ * a visible Forge review comment and no `fixedTime` was supplied.
  */
 export async function captureStableAria(
   page: Page,
   selector: string,
   workspaceCwd: string,
   options: {
+    fixedTime?: number
     normalizeAge?: boolean
     replacements?: readonly (readonly [value: string, token: string])[]
   } = {},
 ): Promise<string> {
+  if (options.fixedTime !== undefined) {
+    expect(await page.evaluate(() => Date.now()), `${selector}: set page.clock.setFixedTime(fixedTime) before rendering`)
+      .toBe(options.fixedTime)
+  }
   const region = page.locator(selector).first()
   const age = options.normalizeAge === true
   const normalize = (snapshot: string): string => {
@@ -1674,6 +1776,12 @@ export async function captureStableAria(
     previous = current
     return stable
   }, { timeout: 5_000, message: 'aria snapshot did not stabilize' }).toBe(true)
+  if (options.fixedTime === undefined) {
+    const comment = page.locator('[data-forge-thread-comment]:visible')
+    if (await region.and(comment).or(region.locator(comment)).count() > 0) {
+      throw new Error(`${selector}: snapshots of visible Forge review comments require page.clock.setFixedTime(fixedTime) before rendering and { fixedTime } at capture`)
+    }
+  }
   return previous
 }
 
@@ -1812,7 +1920,13 @@ export function watchConsole(page: Page): WebConsoleTripwire {
     const text = message.text()
     if (/connection lost|gap repair|discontinuous|web boot: warning/i.test(text)) warnings.push(text)
   })
-  page.on('pageerror', (error) => { pageErrors.push(String(error)) })
+  // WebKit reports a benign layout warning here: an observation callback changed a size and the browser
+  // dropped the follow-up delivery. It describes browser scheduling, not an application fault.
+  page.on('pageerror', (error) => {
+    const text = String(error)
+    if (/ResizeObserver loop/.test(text)) return
+    pageErrors.push(text)
+  })
   return { warnings, pageErrors }
 }
 

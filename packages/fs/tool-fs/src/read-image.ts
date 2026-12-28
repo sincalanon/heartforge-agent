@@ -1,14 +1,7 @@
 /**
- * The model-facing `read_image` tool commits a PNG/JPEG/WebP/GIF file. A path
- * without a file extension is identified from its file signature, while the
- * attachment service's full decode stays authoritative. The files of the call's
- * environment (`ctx.fs` locally) own path resolution and read access; names only
- * declare media type.
- *
- * The route gate is deliberately stricter than the host upload preflight. An
- * image-reading tool is useful only when the exact calling route can inspect
- * its result, so unknown capability refuses instead of relying on an adapter
- * failure after filesystem and attachment work.
+ * Check that the calling route can inspect images before reading files. Refuse unknown capability.
+ * Signatures identify extensionless input but the attachment decoder makes the final format decision.
+ * @see [Image read result](../README.md#image-read-result)
  * @module @deepseek-ai/dsh-tool-fs/src/read-image
  */
 
@@ -23,7 +16,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { ImageInputError } from './image-error.ts'
 import { resolveRegularReadTarget } from './read-target.ts'
-import type { CallFileSelection } from './environment.ts'
+import type { CallFileSelection } from './exec-host.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** Extensions `read_image` accepts; magic-byte validation at the attachment service stays authoritative. */
@@ -306,20 +299,14 @@ export function applyReadImageTool(ctx: Context, selection: CallFileSelection): 
         },
       },
       render: (_args, value) => imageReadContent(value),
-      // Persist the resolved path only. The attachment reference is NOT copied
-      // here: the settled `content` already carries the image block with the
-      // complete reference, so a second copy would keep two records of one fact —
-      // and a `tools/post-execute` hook that legitimately replaces the content
-      // would leave the stale copy behind, showing an image the result no longer
-      // returns. The path needs its own structured record because the content
-      // carries it only as model-facing envelope text, which the client does not
-      // parse.
+      // Persist the resolved display path only. Read the attachment from settled content so
+      // replacements by post-execute hooks cannot leave a stale image in the card.
       presentationMeta: (_args, value) => ({ path: value.path }),
     },
     // Content-addressed attachment writes are idempotent, so concurrent reads
     // of the same file cannot conflict.
     isConcurrencySafe: () => true,
-    environment: 'bound',
+    host: 'bound',
     async execute(args, exec) {
       if (args.file_path.trim().length === 0) throw new ToolArgsError(['file_path must be a non-empty string'])
 

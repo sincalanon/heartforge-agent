@@ -16,7 +16,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 const capabilities: SubagentCapabilities = {
-  agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false,
+  agentOptions: false, agentPreset: false, depthLimit: false,
 }
 
 async function setup(start: (request: SubagentStartRequest) => Promise<SubagentRun>) {
@@ -36,7 +36,7 @@ async function setup(start: (request: SubagentStartRequest) => Promise<SubagentR
       ...name === undefined ? {} : { name },
       parent, prompt: [{ type: 'text', text: 'Work independently' }],
     }),
-    records: () => ctx.sessionProjections.snapshot(parent.session, ['subagentCatalog']).values.subagentCatalog,
+    records: () => ctx.sessionProjections.getProjections(parent.session, ['subagentCatalog']).values.subagentCatalog,
   }
 }
 
@@ -51,7 +51,6 @@ function execution() {
 
 const completed: SubagentResult = {
   output: [{ type: 'text', text: 'Reviewed three files.' }],
-  structured: { files: 3 },
   stopReason: 'completed',
 }
 
@@ -114,7 +113,7 @@ describe('external subagent activations', () => {
         })).rejects.toMatchObject({ code: change === 'drain' ? 'DRAINING' : 'UNAUTHORIZED' })
         await drain
         expect(backend.dispose).toHaveBeenCalledTimes(1)
-        expect(fixture.ctx.sessionProjections.snapshot(session, ['subagentCatalog']).values.subagentCatalog).toEqual([])
+        expect(fixture.ctx.sessionProjections.getProjections(session, ['subagentCatalog']).values.subagentCatalog).toEqual([])
         expect(parent.inbox.nextTurn).toEqual([])
       } finally {
         detachReplacement?.()
@@ -303,7 +302,6 @@ describe('external subagent activations', () => {
       })
       const text = notice.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
       expect(text).toContain('Reviewed three files.')
-      expect(text).toContain('Structured result: {"files":3}')
       expect(text).toContain('External transport failed.')
       expect(text).not.toContain('follow-up')
     }
@@ -340,7 +338,6 @@ describe('external subagent activations', () => {
       const text = notice.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
       expect(text).toContain('finished')
       expect(text).toContain('Reviewed three files.')
-      expect(text).toContain('Structured result: {"files":3}')
       expect(text).not.toContain('failed before it finished')
       expect(text).not.toContain('SECRET_TOKEN')
       expect(text).not.toContain('/private/path')
@@ -354,8 +351,10 @@ it('records external membership at creation without publishing settlement update
   const backend = execution()
   const fixture = await setup(async () => backend.run)
   const snapshots: unknown[] = []
-  fixture.ctx.sessionProjections.snapshot(fixture.parent.session)
-  const unsubscribe = fixture.ctx.sessionProjections.onChanged(() => { snapshots.push(fixture.records()) })
+  fixture.ctx.sessionProjections.getProjections(fixture.parent.session)
+  const unsubscribe = fixture.ctx.sessionProjections.onChanged((_s, key) => {
+    if (key === 'subagentCatalog') snapshots.push(fixture.records())
+  })
   try {
     const activation = await fixture.start('parent')
     const expected = { id: activation.childId, mode: 'external', label: 'External work' }

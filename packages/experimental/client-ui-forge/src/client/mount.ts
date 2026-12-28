@@ -19,7 +19,7 @@ import type { ForgeReviewThread } from '@deepseek-ai/dsh-experimental-forge/type
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type {
-  ForgeChangeRequestListState, ForgeChangeRequestStatesFrame, ForgeExtensionState, ForgePanelState,
+  ForgeChangeRequestListState, ForgeChangeRequestStatesFrame, ForgeExtensionState, ForgePanelState, ForgeProviderHostsFrame,
 } from '../types.ts'
 import { actionReporter } from './action-notices.ts'
 import { AnnotationView } from './annotations.ts'
@@ -53,11 +53,6 @@ import {
   createNoticeSource, createPanelSource, createStreamSource, foldStates, pageVisibility, type PanelSource, type PanelStream,
 } from './source.ts'
 import { numberOf, type ChangeRequestEntry } from './status.ts'
-import type { WorktreeRequestResult } from './WorktreeNameDialog.tsx'
-import { WorktreeProgress, type WorktreeProgressInjected } from './WorktreeProgress.tsx'
-import { WorktreeSettings } from './WorktreeSettings.tsx'
-import { WorktreeSettingsForm, type WorktreeSettings as WorktreeSettingsFields } from './worktree-settings-form.ts'
-import { WorktreeToggle, type WorktreeToggleInjected } from './WorktreeToggle.tsx'
 
 /**
  * Services required before the Remote contribution mounts, including the `uiResponsive` owner of the `useMediaQuery`
@@ -70,12 +65,6 @@ export const inject = [
 
 /** The Forge bundle, whose page on the Plugins page lists the rows below. */
 export const FORGE_BUNDLE = '@deepseek-ai/dsh-experimental-forge-bundle'
-
-/** The worktree row of the Forge bundle, whose Plugins page carries the archive cleanup switch. */
-export const WORKTREE_ROW_KEY = `${FORGE_BUNDLE}#worktree`
-
-/** The Loader entry id the worktree service's settings namespace follows. */
-export const WORKTREE_NS = 'worktree'
 
 /**
  * The provider rows of the Forge bundle whose Plugins pages carry a host list. A row's id is also the Loader entry id
@@ -94,7 +83,7 @@ function openLink(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
-/** Per-Session stores shared by the Session panel entries, the New Session option, and the worktree card. */
+/** Per-Session stores shared by the Session panel entries and the changes view. */
 interface SessionStores {
   readonly panel: PanelSource
   readonly reviews: WeakMap<AbortSignal, ReviewQueue>
@@ -117,44 +106,6 @@ function registerUi(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'forge-panel: dictionaries')
   const t = ctx.locale.bind(NS)
   const notices = createNoticeSource()
-  const lifetime = new AbortController()
-  ctx.effect(() => () => { lifetime.abort() })
-  /**
-   * Wait for a scheduled cleanup to finish and report a failure; `retained` restores the plain
-   * single-Session notice only when that notice announced the cleanup.
-   */
-  const followCleanup = (sessionId: SessionId, revision: number, announced: boolean): void => {
-    void ctx.remote.forgePanel.worktreeCleanup(sessionId, revision).then((completed) => {
-      if (lifetime.signal.aborted || !completed.ok || completed.value === null) return
-      if (completed.value.status === 'failed') ctx.emit('workspace/archive-followup-failed', sessionId, t('toast.archiveCleanupFailed'))
-      else if (announced && completed.value.status === 'retained') ctx.emit('workspace/archive-followup-settled', sessionId)
-    }).catch((error: unknown) => {
-      if (!lifetime.signal.aborted) console.warn('archive worktree cleanup result unavailable:', error)
-    })
-  }
-  ctx.on('workspace/archive-notice', async (sessionId, next) => {
-    const fallback = await next()
-    const result = await ctx.remote.forgePanel.worktreeCleanup(sessionId, null)
-    if (!result.ok || result.value === null) return fallback
-    const { revision, status } = result.value
-    if (status === 'failed') return { text: t('toast.archiveCleanupFailed'), tone: 'warning' }
-    if (status !== 'scheduled') return fallback
-    followCleanup(sessionId, revision, true)
-    return { text: t('toast.archiveCleanupScheduled'), tone: 'success' }
-  })
-  // A Workspace archive announces only its count, so cleanup reports just failures, per Session.
-  ctx.on('workspace/sessions-archived', (sessionIds) => {
-    for (const sessionId of sessionIds) {
-      ctx.remote.forgePanel.worktreeCleanup(sessionId, null).then((result) => {
-        if (lifetime.signal.aborted || !result.ok || result.value === null) return
-        const { revision, status } = result.value
-        if (status === 'failed') ctx.emit('workspace/archive-followup-failed', sessionId, t('toast.archiveCleanupFailed'))
-        else if (status === 'scheduled') followCleanup(sessionId, revision, false)
-      }).catch((error: unknown) => {
-        if (!lifetime.signal.aborted) console.warn('archive worktree cleanup state unavailable:', error)
-      })
-    }
-  })
   /**
    * Follow a Session's panel only after its own history connection opened: the Host resolves the `follow` argument
    * by resuming the Session's Agent, which would otherwise read the Session log a second time beside that opening.
@@ -461,45 +412,6 @@ function registerUi(ctx: Context): void {
       report: notices.report,
     }
   }
-  /** Request a worktree; a refused branch name goes back to the naming dialog, any other failure to a toast. */
-  const requestWorktree = async (sessionId: SessionId, from: string | null, name: string | null): Promise<WorktreeRequestResult> => {
-    const result = await ctx.remote.forgePanel.requestWorktree(sessionId, from, name)
-    if (result.ok) return 'accepted'
-    if (result.error.code === 'forgePanel/branch-exists') return 'branch-exists'
-    if (result.error.code === 'forgePanel/invalid-name') return 'invalid-name'
-    settled(result, 'toast.worktreeFailed', { 'forgePanel/session-started': 'toast.worktreeStarted' })
-    return 'failed'
-  }
-  const progressFace = (sessionId: SessionId): WorktreeProgressInjected => {
-    const store = storesOf(sessionId)
-    return {
-      hooks: { panel: store.panel.hooks.panel },
-      stop: () => {
-        void ctx.remote.forgePanel.stopCreation(sessionId).then(result => settled(result, 'toast.worktreeFailed'))
-      },
-      retry: (fetch) => {
-        void ctx.remote.forgePanel.retryWorktree(sessionId, fetch).then(result => settled(result, 'toast.worktreeFailed'))
-      },
-      request: async (from, name) => await requestWorktree(sessionId, from, name),
-      withdraw: () => {
-        void ctx.remote.forgePanel.cancelWorktree(sessionId).then(result => settled(result, 'toast.worktreeFailed'))
-      },
-      restore: () => restore(sessionId),
-      leave: () => {
-        void ctx.remote.forgePanel.continueInProject(sessionId).then(result => settled(result, 'toast.leaveFailed'))
-      },
-    }
-  }
-  const worktreeFace = (sessionId: SessionId): WorktreeToggleInjected => {
-    const store = storesOf(sessionId)
-    return {
-      hooks: { panel: store.panel.hooks.panel },
-      request: async (from, name) => await requestWorktree(sessionId, from, name),
-      cancel: async () => settled(await ctx.remote.forgePanel.cancelWorktree(sessionId), 'toast.worktreeFailed',
-        { 'forgePanel/session-started': 'toast.worktreeStarted' }),
-      bases: (query, signal) => ctx.remote.forgePanel.worktreeBases(sessionId, query, signal),
-    }
-  }
   ctx.slots.inject('conversation.session.panel.section', function* () {
     yield ctx.slots.register({
       name: 'conversation.session.panel.section',
@@ -542,12 +454,6 @@ function registerUi(ctx: Context): void {
   ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab.title', key: CHANGES_ID, locale: NS,
   }, ChangesTabTitle))
-  ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
-    name: 'conversation.hero.options', id: 'forge-panel.worktree', locale: NS, inject: worktreeFace,
-  }, WorktreeToggle))
-  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
-    name: 'conversation.input.dock', id: 'forge-panel.worktree', order: 5, locale: NS, inject: progressFace,
-  }, WorktreeProgress))
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'forge-panel.toast', locale: NS,
     inject: () => ({ hooks: notices.hooks, dismiss: notices.dismiss }),
@@ -570,12 +476,13 @@ function registerUi(ctx: Context): void {
     notices, settled, nameOf, openLink, copyText, copyPath, locale, quoteReview: addReviewToInput, quoteThread: addThreadToInput,
     hostSettings: FORGE_BUNDLE,
   })
-  const worktreeSettings = new WorktreeSettingsForm(ctx.configForms.get<WorktreeSettingsFields>(WORKTREE_NS))
-  ctx.effect(() => () => { worktreeSettings.dispose() }, 'forge-panel: worktree settings form')
-  ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-    name: 'plugins.row.config', key: WORKTREE_ROW_KEY, locale: NS, inject: () => worktreeSettings.inject(),
-  }, WorktreeSettings))
   const hostRows = HOST_ROWS.map(row => ({ ...row, scope: ctx.configForms.get<HostSettingsFields>(row.row) }))
+  // The hosts every provider serves, streamed while a row page reads them.
+  const providerHosts = createStreamSource<ForgeProviderHostsFrame, ReadonlyMap<string, readonly string[]>>({
+    open: signal => ctx.remote.forgePanel.providerHosts(signal),
+    subscribeReset: listener => ctx.on('connection/reset', listener),
+  }, new Map(), (_previous, frame) => new Map(frame.providers.map(({ forge, hosts }) => [forge, hosts])))
+  ctx.effect(() => () => { providerHosts.close() }, 'forge-panel: provider host stream')
   for (const { forge, row, scope } of hostRows) {
     // A host has one provider, so a row refuses the hosts the other rows serve now.
     const taken = (): string[] => hostRows.flatMap(other => other.row === row ? [] : other.scope.getSnapshot().value?.hosts ?? [])
@@ -588,7 +495,7 @@ function registerUi(ctx: Context): void {
     const { hooks, ...actions } = form.inject()
     const face: HostSettingsInjected = {
       ...actions,
-      hooks: { ...hooks, signIn: signIn.states },
+      hooks: { ...hooks, signIn: signIn.states, providerHosts: providerHosts.observable },
       forge,
       checkSignIn: (hosts, visibly) => { signIn.check(hosts, visibly) },
       copyCommand: (command) => { copy(command, 'toast.commandCopied') },
@@ -607,7 +514,7 @@ function registerUi(ctx: Context): void {
  */
 export async function mountForgePanel(ctx: Context, contribution: TypertRemoteContribution): Promise<() => Promise<void>> {
   const unmountRemote = await ctx.remote.$mount(contribution)
-  const ui = ctx.inject(['remote.forgePanel', ...inject.slice(1)], registerUi)
+  const ui = ctx.inject(['remote:forgePanel', ...inject.slice(1)], registerUi)
   try {
     await ui
   } catch (error) {

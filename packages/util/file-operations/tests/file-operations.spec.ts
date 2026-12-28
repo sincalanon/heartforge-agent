@@ -2,7 +2,7 @@
  * `fileOperation` and `fileOperations` with a caller-supplied machine. `@deepseek-ai/dsh-fs-local` runs every
  * `FileSystem` operation through them, so its tests cover the file rules; these cover the defaults a caller leaves to
  * the module, machine answers a test host may not produce, such as a permission denial, a symbolic link or a FIFO,
- * and the result bound and write sandbox that an execution environment's run supplies.
+ * and the result bound and write sandbox that an execution host's run supplies.
  */
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import * as fs from 'node:fs/promises'
@@ -126,6 +126,69 @@ describe('fileOperation', () => {
     const windows = path.win32.resolve('C:foo', 'a.txt')
     expect(await resolveIn('win32', path.win32, 'C:\\base')).toEqual({ display: windows, real: windows })
   })
+
+  it('compounds resolve, stat, and bounded read in readRegular', async (context) => {
+    const dir = await testDirectory(context)
+    const sub = path.join(dir, 'sub')
+    await mkdir(sub)
+    const file = path.join(sub, 'a.txt')
+    await writeFile(file, 'hello')
+    const realFile = await realpath(file)
+    const realSub = await realpath(sub)
+
+    expect(await fileOperation({ op: 'readRegular', path: 'sub/a.txt', cwd: undefined }, machine(dir)))
+      .toEqual({ status: 'file', display: file, real: realFile, info: { version: expect.any(String) as string, type: 'file', size: 5, mode: expect.any(Number) as number }, content: 'hello' })
+    expect(await fileOperation({ op: 'readRegular', path: 'a.txt', cwd: 'sub' }, machine(dir)))
+      .toMatchObject({ status: 'file', display: file, real: realFile, content: 'hello' })
+    expect(await fileOperation({ op: 'readRegular', path: 'missing.txt', cwd: sub }, machine(dir)))
+      .toEqual({ status: 'absent', display: path.join(sub, 'missing.txt'), real: path.join(realSub, 'missing.txt') })
+    expect(await fileOperation({ op: 'readRegular', path: 'sub', cwd: undefined }, machine(dir)))
+      .toMatchObject({ status: 'not-file', display: sub, real: realSub, info: { type: 'directory' } })
+
+    const readSpy = vi.fn(fs.readFile)
+    const machineFs = Object.assign({ ...fs }, { readFile: readSpy })
+    expect(await fileOperation({ op: 'readRegular', path: 'sub/a.txt', cwd: undefined, streamMinSize: 5 }, { ...machine(dir), fs: machineFs }))
+      .toMatchObject({ status: 'stream', display: file, real: realFile, info: { type: 'file', size: 5 } })
+    expect(readSpy).not.toHaveBeenCalled()
+  })
+
+  it('reads bounded byte ranges without loading the whole file', async (context) => {
+    const dir = await testDirectory(context)
+    const file = path.join(dir, 'ramp.bin')
+    await writeFile(file, Buffer.from([10, 20, 30, 40, 50]))
+    expect(await fileOperation({ op: 'byteRange', path: file, display: file, offset: 1, length: 3 }, machine(dir)))
+      .toEqual(new Uint8Array([20, 30, 40]))
+    expect(await fileOperation({ op: 'byteRange', path: file, display: file, offset: 4, length: 10 }, machine(dir)))
+      .toEqual(new Uint8Array([50]))
+    expect(await fileOperation({ op: 'byteRange', path: file, display: file, offset: 10, length: 4 }, machine(dir)))
+      .toEqual(new Uint8Array([]))
+    expect(await fileOperation({ op: 'byteRange', path: file, display: file, offset: 0, length: 0 }, machine(dir)))
+      .toEqual(new Uint8Array([]))
+    await expect(fileOperation(
+      { op: 'byteRange', path: file, display: file, offset: 0, length: 100 },
+      { ...machine(dir), limits: { maxMessageBytes: 4100 } },
+    )).rejects.toMatchObject({ code: 'FS_TOO_LARGE' })
+    const failedOpen = Object.assign({ ...fs }, {
+      open: vi.fn().mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' })),
+    })
+    await expect(fileOperation(
+      { op: 'byteRange', path: file, display: file, offset: 0, length: 2 },
+      { ...machine(dir), fs: failedOpen },
+    )).rejects.toMatchObject({ code: 'FS_PERMISSION_DENIED' })
+
+    const abortController = new AbortController()
+    const abortingStatFs = Object.assign({ ...fs }, {
+      stat: vi.fn(async (target: Parameters<typeof fs.stat>[0], opts?: Parameters<typeof fs.stat>[1]) => {
+        const result = await fs.stat(target, opts)
+        abortController.abort()
+        return result
+      }),
+    })
+    await expect(fileOperation(
+      { op: 'byteRange', path: file, display: file, offset: 0, length: 0 },
+      { ...machine(dir), fs: abortingStatFs, signal: abortController.signal },
+    )).rejects.toMatchObject({ code: 'FS_ABORTED' })
+  })
 })
 
 describe('fileOperation with a result limit', () => {
@@ -138,9 +201,10 @@ describe('fileOperation with a result limit', () => {
     const run = (request: FileOperationRequest) => fileOperation(request, env).catch(fileOperationError)
     expect(await run({ op: 'list', path: path.join(dir, 'empty'), display: 'empty' })).toEqual([])
     expect(await run({ op: 'list', path: dir, display: dir }))
-      .toMatchObject({ code: 'FS_TOO_LARGE', message: `cannot list "${dir}": larger than the environment connection carries` })
-    const tooLarge = { code: 'FS_TOO_LARGE', message: `cannot read "${file}": larger than the environment connection carries` }
+      .toMatchObject({ code: 'FS_TOO_LARGE', message: `cannot list "${dir}": larger than the execution host connection carries` })
+    const tooLarge = { code: 'FS_TOO_LARGE', message: `cannot read "${file}": larger than the execution host connection carries` }
     expect(await run({ op: 'read', path: file, display: file })).toMatchObject(tooLarge)
+    expect(await run({ op: 'readRegular', path: 'a.txt', cwd: dir })).toMatchObject(tooLarge)
     expect(await run({ op: 'load', path: file, display: file, verb: 'read', expected: undefined })).toMatchObject(tooLarge)
     expect(await run({ op: 'edit', path: file, display: file, edit: { oldString: 'a', newString: 'b', replaceAll: false }, expected: undefined }))
       .toMatchObject({ code: 'FS_TOO_LARGE' })
@@ -151,7 +215,7 @@ describe('fileOperation with a result limit', () => {
   })
 })
 
-describe('fileOperation under an execution environment file guard', () => {
+describe('fileOperation under an execution host file guard', () => {
   /** The guard's refusal of one write-class call: a name of its own and the `SANDBOX_DENIED` code. */
   const refusal = (call: string, target: string): Error => Object.assign(
     new Error(`cannot ${call} "${target}": file access denied under workspace-write mode; writable roots: /srv/app`),
@@ -241,6 +305,13 @@ describe('fileOperations', () => {
     expect(await files.lstat('~/a.txt')).toBeUndefined()
   })
 
+  it('reads only the requested byte window through the shared operations', async (context) => {
+    const dir = await testDirectory(context)
+    await writeFile(path.join(dir, 'window'), 'abcd')
+    const files = fileOperations(runnerIn(dir), { ...options, cwd: dir })
+    expect(await files.readByteRange(await files.resolve('window'), { offset: 1, length: 2 })).toEqual(Uint8Array.of(98, 99))
+  })
+
   it('refuses a move onto its own target before running an operation', async (context) => {
     const dir = await testDirectory(context)
     const requests: FileOperationRequest[] = []
@@ -260,8 +331,27 @@ describe('fileOperations', () => {
     const hunk = (from: string, to: string) => [{ lineNumber: 1, oldLines: [from], newLines: [to], isEndOfFile: false }]
     expect(await files.patchText(target, hunk('one', 'two'))).toMatchObject({ before: 'one\n', after: 'two\n' })
     await expect(files.patchText(target, hunk('two', 'three'))).rejects.toMatchObject({
-      name: 'FsError', code: 'FS_TOO_LARGE', message: `cannot patch "${file}": larger than the environment connection carries`,
+      name: 'FsError', code: 'FS_TOO_LARGE', message: `cannot patch "${file}": larger than the execution host connection carries`,
     })
     expect(await readFile(file, 'utf8')).toBe('two\n')
+  })
+
+  it('exposes readRegular through fileOperations with target keys and stat metadata', async (context) => {
+    const dir = await testDirectory(context)
+    await mkdir(path.join(dir, 'sub'))
+    await writeFile(path.join(dir, 'sub', 'a.txt'), 'hello')
+    const files = fileOperations(runnerIn(dir), { ...options, cwd: dir })
+    expect(await files.readRegular('sub/a.txt')).toMatchObject({
+      status: 'file', target: { displayPath: path.join(dir, 'sub', 'a.txt') }, info: { type: 'file', size: 5 }, content: 'hello',
+    })
+    expect(await files.readRegular('a.txt', { cwd: path.join(dir, 'sub'), streamMinSize: 5 })).toMatchObject({
+      status: 'stream', info: { type: 'file', size: 5 },
+    })
+    expect(await files.readRegular('missing.txt')).toMatchObject({
+      status: 'absent', target: { displayPath: path.join(dir, 'missing.txt') },
+    })
+    expect(await files.readRegular('sub')).toMatchObject({
+      status: 'not-file', info: { type: 'directory' },
+    })
   })
 })

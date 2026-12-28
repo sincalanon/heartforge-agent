@@ -1,9 +1,10 @@
-import { prepareStoredSession, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { checkpointRowsOf, createLiveSession, prepareStoredSession, restoreCheckpoint } from '@deepseek-ai/dsh-agent-loop-testkit'
+import type { CheckpointRows, DecodedSessionLog } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { Mock } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import ForgeService from '@deepseek-ai/dsh-experimental-forge'
-import { buildSessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader } from '@deepseek-ai/dsh-session'
 import SessionStore, { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -56,12 +57,15 @@ function push(session: Session, callId: string, branch: string, remote?: string)
   shellTurn(session, [{ callId, command: `git push -u origin ${branch}`, output: pushOutput(branch, remote) }])
 }
 
-/** Restore checkpoint rows over the Session log suffix that starts at `from`, as a cold read does. */
+/** Replay the Session's complete log from checkpoint rows, as a cold read does, and return the rows at its end. */
 function restorer(ctx: Context, session: Session) {
-  const events = session.snapshotEvents()
-  return (checkpoints: ReturnType<Context['sessionProjections']['checkpoint']>, from: number) => ctx.sessionProjections.restore(
-    checkpoints, events.slice(from), SessionLogOffset(from), session.header, session.inheritedEventCount,
-  ).checkpoint
+  const log: DecodedSessionLog = {
+    header: session.header,
+    events: session.snapshotEvents(),
+    inheritedEventCount: session.inheritedEventCount,
+    eventState: 'shared-frozen',
+  }
+  return (checkpoints: CheckpointRows) => restoreCheckpoint(ctx, checkpoints, log).checkpoint
 }
 
 async function settle(): Promise<void> {
@@ -229,6 +233,18 @@ describe('forgeSession discovery', () => {
     expect(records(session)).toEqual([])
   })
 
+  it('logs a lookup the host refused', async () => {
+    const { ctx, provider, session } = await open()
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    provider.findImpl = () => Promise.resolve({ code: 'unauthenticated', message: 'fake: head branch lookup failed: Bad credentials' })
+    push(session, 'push', 'feat')
+
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalledWith('forge-session: change request lookup for feat failed: fake: head branch lookup failed: Bad credentials')
+    })
+    expect(records(session)).toEqual([])
+  })
+
   it('times out a lookup', async () => {
     const { ctx, provider, session } = await open({ discoveryTimeoutMs: 20 })
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
@@ -331,7 +347,7 @@ describe('forgeSession watch', () => {
     const calls = listener.mock.calls.length
     ctx.emit('forge/providers-changed', 'fake')
     expect(listener).toHaveBeenCalledTimes(calls)
-    expect(ctx.forge.latest(pull(7))).toBeUndefined()
+    expect(ctx.forge.status.latest(pull(7))).toBeUndefined()
   })
 
   function lastList(listener: Mock<SessionChangeRequestsListener>): readonly SessionChangeRequest[] {
@@ -344,7 +360,7 @@ describe('forgeSession watch', () => {
     const other = await createLiveSession(ctx, { id: brandString<SessionId>('forge-watch-status-other') })
     create(other, 'other', pullUrl(1))
     // Another watcher read the status before the Sessions are watched.
-    const stop = ctx.forge.watch(pull(1), () => {})
+    const stop = ctx.forge.status.watch(pull(1), () => {})
     await vi.waitFor(() => { expect(provider.fetches).toEqual([[1]]) })
     await new Promise(resolve => setTimeout(resolve, 5))
 
@@ -378,8 +394,8 @@ describe('forgeSession watch', () => {
 
     ctx.forgeSession.dismiss(session, pullUrl(1))
     expect(lastList(listener).map(entry => entry.url)).toEqual(['https://github.com/octo/demo/pull/5', pullUrl(2)])
-    expect(ctx.forge.latest(pull(1))).toBeUndefined()
-    expect(ctx.forge.latest(pull(2))).toBeDefined()
+    expect(ctx.forge.status.latest(pull(1))).toBeUndefined()
+    expect(ctx.forge.status.latest(pull(2))).toBeDefined()
     expect(ctx.forgeSession.changeRequests(session)).toEqual(lastList(listener))
   })
 
@@ -419,16 +435,16 @@ describe('forgeSession watch', () => {
       },
     })
     await fiber
-    await vi.waitFor(() => { expect(ctx.forge.latest(pull(1))).toBeDefined() })
+    await vi.waitFor(() => { expect(ctx.forge.status.latest(pull(1))).toBeDefined() })
 
     stop()
-    expect(ctx.forge.latest(pull(1))).toBeDefined()
+    expect(ctx.forge.status.latest(pull(1))).toBeDefined()
     await fiber.dispose()
-    expect(ctx.forge.latest(pull(1))).toBeUndefined()
+    expect(ctx.forge.status.latest(pull(1))).toBeUndefined()
 
     create(session, 'second', pullUrl(2))
     await settle()
-    expect(ctx.forge.latest(pull(2))).toBeUndefined()
+    expect(ctx.forge.status.latest(pull(2))).toBeUndefined()
   })
 
   it('logs a listener failure and still notifies the others', async () => {
@@ -458,7 +474,7 @@ describe('forgeSession polls after commands', () => {
     create(session, 'unserved', UNSERVED)
     create(session, 'hidden', pullUrl(3))
     ctx.forgeSession.dismiss(session, pullUrl(3))
-    const announced = vi.spyOn(ForgeService.prototype, 'expectChange')
+    const announced = vi.spyOn(ctx.forge.status, 'expectChange')
     onTestFinished(() => { announced.mockRestore() })
 
     push(session, 'push', 'feat')
@@ -494,7 +510,7 @@ describe('forgeSession polls after commands', () => {
 
     const end = startShellTurn(session, [{ callId: 'merge', command: 'gh pr merge 1 --squash', output: '' }])
     await pause(5)
-    ctx.forge.refresh(pull(1))
+    ctx.forge.status.refresh(pull(1))
     await vi.waitFor(() => { expect(provider.fetches).toEqual([[1], [1]]) })
     end()
     await pause(20)
@@ -505,7 +521,7 @@ describe('forgeSession polls after commands', () => {
 
 describe('forgeSession command rules', () => {
   const version = (ctx: Context, session: Session): number | undefined =>
-    ctx.sessionProjections.checkpoint(session).forgeChangeRequests?.ver
+    checkpointRowsOf(ctx, session).forgeChangeRequests?.ver
 
   it('folds the commands a Session ran before a rule registers, and notifies its watchers', async () => {
     const { ctx, session } = await open({}, [])
@@ -591,12 +607,12 @@ describe('forgeSession command rules', () => {
     await registering(ctx, TEA_COMMANDS)
     await settled()
 
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('re-registering the forgeChangeRequests projection with new command rules failed, so it keeps the earlier rules: session projection key'))
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('re-registering the forgeChangeRequests projection with new command rules failed, so it keeps the earlier rules: session state key'))
     expect(error).not.toHaveBeenCalled()
     expect(ctx.forgeSession.changeRequests(session)).toMatchObject([{ url: pullUrl(1) }])
     // The restored registration, not the foreign one, keeps the clients' view.
     await foreign.dispose()
-    expect(ctx.sessionProjections.checkpoint(session).forgeChangeRequests).toMatchObject({ ver: compileRules([GH_COMMANDS]).version })
+    expect(checkpointRowsOf(ctx, session).forgeChangeRequests).toMatchObject({ ver: compileRules([GH_COMMANDS]).version })
 
     vi.spyOn(ctx.sessionProjections, 'register').mockRejectedValueOnce('unavailable').mockRejectedValueOnce(new Error('still unavailable'))
     await registering(ctx, { ...TEA_COMMANDS, id: 'tea2', executable: 'tea2' })
@@ -611,7 +627,7 @@ describe('forgeSession command rules', () => {
     ctx.forgeSession.registerCommands(TEA_COMMANDS)
     await service.dispose()
     await settled()
-    expect(ctx.sessionProjections.checkpoint(await createLiveSession(ctx, { id: brandString<SessionId>('forge-after-reregistration-dispose') }))).not.toHaveProperty('forgeChangeRequests')
+    expect(checkpointRowsOf(ctx, await createLiveSession(ctx, { id: brandString<SessionId>('forge-after-reregistration-dispose') }))).not.toHaveProperty('forgeChangeRequests')
     expect(error.mock.calls).toEqual([])
   })
 })
@@ -620,17 +636,18 @@ describe('forgeSession lifecycle', () => {
   it('recovers references from an old checkpoint and preserves them across checkpoint suffix replay', async () => {
     const { ctx, session } = await open()
     create(session, 'create', pullUrl(1))
-    const rows = ctx.sessionProjections.checkpoint(session)
-    const offset = session.snapshotEvents().length
+    const rows = checkpointRowsOf(ctx, session)
+    // The rows sit at the log end, so a replay from them folds only the events appended below.
+    expect(rows.forgeChangeRequests?.seq).toBe(session.seq - 1)
     shellTurn(session, [{ callId: 'number', command: 'gh pr view 9 -R fake.test/octo/demo --json number', output: '{"number":9}' }])
     appendPluginRecord(session, 'plugin:forge-session/binding', { action: 'reference', url: pullUrl(8) })
     appendPluginRecord(session, 'plugin:forge-session/binding', { action: 'dismiss', url: pullUrl(9) })
-    const expected = ctx.sessionProjections.checkpoint(session)
+    const expected = checkpointRowsOf(ctx, session)
     const restore = restorer(ctx, session)
-    expect(restore({}, 0)).toEqual(expected)
-    expect(restore(rows, offset)).toEqual(expected)
+    expect(restore({})).toEqual(expected)
+    expect(restore(rows)).toEqual(expected)
     const row = rows.forgeChangeRequests!
-    expect(restore({ forgeChangeRequests: { ...row, ver: 2 } }, 0)).toEqual(expected)
+    expect(restore({ forgeChangeRequests: { ...row, ver: 2 } })).toEqual(expected)
     expect(expected.forgeChangeRequests?.val).toMatchObject({ bindings: [
       { url: pullUrl(1), origin: 'created', dismissed: false },
       { url: pullUrl(9), origin: 'referenced', dismissed: true },
@@ -641,15 +658,15 @@ describe('forgeSession lifecycle', () => {
   it('refolds a checkpoint that predates program dispatches and matches full replay across a program suffix', async () => {
     const { ctx, session } = await open()
     programTurn(session, 'first', [{ command: 'gh pr create --fill', output: `${pullUrl(1)}\n` }])
-    const rows = ctx.sessionProjections.checkpoint(session)
-    const offset = session.snapshotEvents().length
+    const rows = checkpointRowsOf(ctx, session)
+    expect(rows.forgeChangeRequests?.seq).toBe(session.seq - 1)
     programTurn(session, 'second', [{ command: 'gh pr view 2 --repo fake.test/octo/demo', output: 'title:\tChange 2' }])
-    const expected = ctx.sessionProjections.checkpoint(session)
+    const expected = checkpointRowsOf(ctx, session)
     const restore = restorer(ctx, session)
     const row = rows.forgeChangeRequests!
-    expect(restore(rows, offset)).toEqual(expected)
+    expect(restore(rows)).toEqual(expected)
     // A row written before dispatches folded holds no binding for them; its version makes recovery refold the log.
-    expect(restore({ forgeChangeRequests: { ...row, ver: 3, val: { pending: [], bindings: [], pushes: [] } } }, 0)).toEqual(expected)
+    expect(restore({ forgeChangeRequests: { ...row, ver: 3, val: { pending: [], bindings: [], pushes: [] } } })).toEqual(expected)
     expect(expected.forgeChangeRequests?.val).toMatchObject({ bindings: [
       { url: pullUrl(1), origin: 'created', dismissed: false },
       { url: pullUrl(2), origin: 'referenced', dismissed: false },
@@ -659,7 +676,7 @@ describe('forgeSession lifecycle', () => {
   it('unregisters its projection and stops discovery when the service fiber is disposed', async () => {
     const { ctx, provider, session, service } = await open()
     create(session, 'create', pullUrl(1))
-    const row = ctx.sessionProjections.checkpoint(session).forgeChangeRequests
+    const row = checkpointRowsOf(ctx, session).forgeChangeRequests
     expect(row?.val).toMatchObject({ bindings: [{ url: pullUrl(1) }] })
 
     await service.dispose()
@@ -667,8 +684,8 @@ describe('forgeSession lifecycle', () => {
     await settle()
 
     // The released unit keeps its last row and folds no event after the unload.
-    expect(ctx.sessionProjections.checkpoint(session)).toHaveProperty('forgeChangeRequests', row)
-    expect(ctx.sessionProjections.checkpoint(await createLiveSession(ctx, { id: brandString<SessionId>('forge-after-service-dispose') }))).not.toHaveProperty('forgeChangeRequests')
+    expect(checkpointRowsOf(ctx, session)).toHaveProperty('forgeChangeRequests', row)
+    expect(checkpointRowsOf(ctx, await createLiveSession(ctx, { id: brandString<SessionId>('forge-after-service-dispose') }))).not.toHaveProperty('forgeChangeRequests')
     expect(provider.lookups).toEqual([])
   })
 

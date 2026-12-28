@@ -298,8 +298,12 @@ describe('minimal manual compaction', () => {
     })
     expect(continuation.messages[0]?.id).not.toBe(initial.messages[0]?.id)
     expect(continuation.tools).toEqual(initial.tools)
-    expect(continuation.messages.flatMap(message => message.content)
-      .some(block => block.type === 'text' && block.text === 'MINIMAL_COMPACT_READY')).toBe(true)
+    // The checkpoint replaces the prompt and its reply. Quoting both would make it no smaller
+    // than that span, so the shortened quote holds the reply alone.
+    const texts = continuation.messages.flatMap(message => message.content)
+      .flatMap(block => block.type === 'text' ? [block.text] : [])
+    expect(texts).not.toContain('MINIMAL_COMPACT_READY')
+    expect(texts.join('\n')).toContain('<recent-messages>\n[Assistant] MINIMAL_COMPACT_READY\n</recent-messages>')
     expect(handle.agent.session.deriveMessages().at(-1)?.content)
       .toEqual([{ type: 'text', text: 'MINIMAL_COMPACT_OK' }])
   })
@@ -358,7 +362,7 @@ describe('minimal manual compaction', () => {
 
   it('keeps its snapshot inventory closed', async () => {
     await assertFixtureInventory(snapshotDir, [
-      'checkpoint.expected.md', 'session.v4.jsonl', 'system-prompt.expected.md', 'tool-schemas.expected.json', 'ui.expected.md',
+      'checkpoint.expected.md', 'session.v4.jsonl', 'tool-schemas.expected.json', 'ui.expected.md',
     ])
   })
 })
@@ -594,7 +598,7 @@ describe('minimal image reading', () => {
 
   it('keeps its snapshot inventory closed', async () => {
     await assertFixtureInventory(snapshotDir, [
-      'session.v4.jsonl', 'system-prompt.expected.md', 'tool-schemas.expected.json', 'ui.expected.md', 'missing-image.expected.md',
+      'session.v4.jsonl', 'ui.expected.md', 'missing-image.expected.md',
     ])
   })
 })

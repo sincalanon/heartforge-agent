@@ -5,7 +5,9 @@
  * geometry; this reads the declarations and evaluates the docking ones for
  * gutters around that boundary. The reserve maximum the probe mirrors is read
  * from ui-conversation's stylesheet as well, so changing either declaration
- * alone fails.
+ * alone fails. The environment row's own stylesheet is read for the rule
+ * that keeps its edit button shown, together with the panel rule it overrides
+ * and the order the package's stylesheets are installed in.
  */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -16,6 +18,10 @@ const css = readFileSync(fileURLToPath(new URL('../src/client/SessionPanel.modul
 const conversationRootCss = readFileSync(
   fileURLToPath(new URL('../../ui-conversation/src/client/skeleton/ConversationRoot.module.css', import.meta.url)), 'utf8',
 ).replace(/\/\*[\s\S]*?\*\//g, ' ')
+const environmentRowCss = readFileSync(fileURLToPath(new URL('../src/client/ProjectEnvironmentRow.module.css', import.meta.url)), 'utf8')
+  .replace(/\/\*[\s\S]*?\*\//g, ' ')
+const projectRowCss = readFileSync(fileURLToPath(new URL('../src/client/ProjectRow.module.css', import.meta.url)), 'utf8')
+  .replace(/\/\*[\s\S]*?\*\//g, ' ')
 
 /** The selector as a pattern that accepts any whitespace around its commas. */
 const selectorPattern = (selector: string): string =>
@@ -75,7 +81,7 @@ const px = (value: string | undefined): number => {
 }
 
 describe('SessionPanel.module.css docking geometry', () => {
-  const metrics = declarationsOf(':global([data-conversation-content]), .panel, .dockProbe')
+  const metrics = declarationsOf(':global(:root)')
   const clear = px(metrics['--panel-clear'])
   const edge = px(metrics['--panel-edge'])
   const minWidth = px(metrics['--panel-min-width'])
@@ -226,10 +232,9 @@ describe('SessionPanel.module.css docking geometry', () => {
     expect([probeWidth(347, 0), probeWidth(348, 0)]).toEqual([0, 1])
   })
 
-  it('asks the Conversation body for exactly the gutter that docks the panel while the probe carries the mark', () => {
-    // One subject-compound :has() matches the body that contains the probe and sets the request there; the body
-    // derives the end inset from it (ui-conversation's end reserve).
-    const request = declarationsOf(':global([data-conversation-content]):has(.dockProbe[data-session-panel-reserve])')
+  it('asks the Conversation body for exactly the gutter that docks the panel while the body carries the mark', () => {
+    // The panel marks the body, which derives the end inset from the request (ui-conversation's end reserve).
+    const request = declarationsOf(':global([data-conversation-content][data-session-panel-reserve])')
     expect(request).toEqual({ '--dsh-chat-end-reserve': 'calc(var(--panel-clear) + var(--panel-edge) + var(--panel-min-width))' })
     expect(css.match(/--dsh-chat-end-reserve:/g)).toHaveLength(1)
   })
@@ -259,18 +264,21 @@ describe('SessionPanel.module.css docking geometry', () => {
 })
 
 describe('SessionPanel.module.css section reordering', () => {
-  it('gives a draggable title row the grab cursor and lays the handle over its end, on the More column, without taking room', () => {
-    expect(declarationsOf('.head')).toMatchObject({ position: 'relative', cursor: 'var(--section-head-cursor)' })
+  it('gives the drag handle the grab cursor and lays it over the end of the title row, while the title toggle handles collapse', () => {
+    expect(declarationsOf('.head')).toMatchObject({ position: 'relative', '--section-fold-opacity': '0' })
+    expect(declarationsOf('.headToggle')).toMatchObject({ cursor: 'pointer' })
+    expect(declarationsOf('.headToggle::after')).toMatchObject({ position: 'absolute', inset: '0' })
+    expect(declarationsOf('.section[data-section-collapsed] > .body')).toEqual({ display: 'none' })
+    expect(declarationsOf('.headFoldIcon')).toMatchObject({ opacity: 'var(--section-fold-opacity)', 'pointer-events': 'none' })
     // Out of the row's flow: 2px in and 24px wide puts its center 14px from the row's end, the rows' More column.
     expect(declarationsOf('.grip')).toMatchObject({
-      'position': 'absolute', 'top': '0', 'right': '2px', 'width': '24px', 'height': '24px',
+      'position': 'absolute', 'top': '0', 'right': '2px', 'z-index': '1', 'width': '24px', 'height': '24px',
       'color': 'var(--dsw-alias-label-tertiary)', 'opacity': '0',
+      'cursor': 'var(--section-grip-cursor)', 'pointer-events': 'var(--section-grip-pointer-events)',
     })
-    // A mark over the row's end: presses reach the title row, and at rest the trailing content, through it.
-    expect(declarationsOf('.grip')['pointer-events']).toBe('none')
   })
 
-  it('shows the handle in place of the trailing content on title-row hover and during a drag', () => {
+  it('shows the handle in place of the trailing content on title-row hover and reveals the fold icon outside the handle', () => {
     expect(declarationsOf('.section[data-dragging] .grip')).toEqual({ opacity: '1' })
     // Hidden, not removed: the trailing content keeps its box, so the title beside it does not move.
     expect(declarationsOf('.section[data-dragging] > .head > .actions')).toEqual({ visibility: 'hidden' })
@@ -279,6 +287,10 @@ describe('SessionPanel.module.css section reordering', () => {
     const hover = [...css.matchAll(/@media \(hover: hover\) \{([\s\S]*?)\n\}/g)].map(block => block[1]).join('\n')
     expect(hover).toMatch(/\.head:hover > \.grip \{\s*opacity: var\(--section-grip-opacity\);/)
     expect(hover).toMatch(/\.head:hover:has\(> \.grip\) > \.actions \{\s*visibility: var\(--section-trailing-visibility\);/)
+    expect(hover).toMatch(new RegExp(
+      '\\.head:hover:not\\(:has\\(> \\.grip:hover\\)\\)'
+      + ":not\\(:has\\(> \\.actions :where\\(button, a, \\[role='button'\\]\\):hover\\)\\) \\{\\s*--section-fold-opacity: 1;",
+    ))
   })
 
   it('plays the entrance and the exit only on a panel that carries the mark', () => {
@@ -406,5 +418,103 @@ describe('SessionPanel.module.css row rules', () => {
       ["[data-session-panel-row]:has(> button[data-row-part='body']:active)", '', ".fold:where(:has(> button[data-row-part='body']:active))"],
     ]
     for (const [inner, tail, own] of pairs) expect(rulesWith(own)[0]!.at).toBe(rowAt(inner, tail))
+  })
+})
+
+describe('ActivitySection.module.css row geometry', () => {
+  const activityCss = readFileSync(fileURLToPath(new URL('../src/client/ActivitySection.module.css', import.meta.url)), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+
+  function activityRule(selector: string): string {
+    const match = new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(activityCss)
+    if (match === null) throw new Error(`ActivitySection.module.css has no ${selector} rule`)
+    return match[1] ?? ''
+  }
+
+  it('lets presses on the decorative chevron and goto arrow reach the row button beneath them', () => {
+    expect(activityRule('.chevron,\n.gotoIcon')).toMatch(/pointer-events:\s*none/)
+    expect(activityRule('.chevronOpen')).toMatch(/transform:\s*rotate\(180deg\)/)
+  })
+
+  it('lifts row-end controls above the row body, drops an empty column, and passes presses through the fallback arrow', () => {
+    expect(activityRule('.actions')).toMatch(/position:\s*relative;[\s\S]*z-index:\s*1;/)
+    expect(activityRule('.actions:has(> [data-slot]:empty)')).toMatch(/display:\s*none/)
+    expect(activityRule(".actions:has(> [data-slot] > [data-activity-action='goto'])")).toMatch(/pointer-events:\s*none/)
+    const button = activityRule('.actions :where(button)')
+    expect(button).toMatch(/width:\s*24px;[\s\S]*height:\s*24px;[\s\S]*margin:\s*-4px;/)
+    expect(button).toMatch(/color:\s*var\(--dsw-alias-label-tertiary\)/)
+  })
+
+  it('keeps an activity row on one 28px line, with the stop target overhanging it', () => {
+    expect(activityRule('.rowLine')).toMatch(/min-height:\s*28px/)
+    expect(activityRule('.rowLine')).toMatch(/padding:\s*4px 6px/)
+    expect(activityRule('.text')).toMatch(/line-height:\s*20px/)
+    expect(activityRule('.stop')).toMatch(/height:\s*24px/)
+    expect(activityRule('.stop')).toMatch(/margin:\s*-2px -4px/)
+  })
+
+  it('keeps the 28px line while the stop control is armed or failed, its pill filling the row padding', () => {
+    const pill = activityRule('.stopArmed,\n.stopFailed')
+    expect(pill).toMatch(/height:\s*20px/)
+    expect(pill).toMatch(/margin:\s*0;/)
+    expect(pill).toMatch(/padding:\s*0 6px/)
+    expect(activityRule('.stopLabel')).toMatch(/line-height:\s*18px/)
+  })
+
+  it('ellipsizes long item names, aligns the fold toggle icon and label with rows above, and separates expanded content', () => {
+    const text = activityRule('.text')
+    expect(text).toMatch(/overflow:\s*hidden/)
+    expect(text).toMatch(/text-overflow:\s*ellipsis/)
+    expect(text).toMatch(/white-space:\s*nowrap/)
+    expect(activityRule('.foldRow')).toMatch(/padding:\s*2px 6px 0/)
+    expect(activityRule('.foldButton')).toMatch(/gap:\s*8px/)
+    expect(activityRule('.foldButton')).toMatch(/background:\s*transparent/)
+    expect(activityRule('.foldIcon')).toMatch(/width:\s*16px/)
+    expect(activityRule('.foldIcon')).toMatch(/height:\s*16px/)
+    expect(activityRule('.content')).toMatch(/margin-top:\s*2px/)
+  })
+})
+
+describe('ProjectEnvironmentRow.module.css edit button', () => {
+  it('keeps the row\'s menu part shown with a rule above the panel rule that hides a row menu until hover or focus', () => {
+    const action = /(?:^|\*\/)\s*\[data-session-panel-environment\] > \.action\s*\{([^{}]*)\}/.exec(environmentRowCss)
+    if (action === null) throw new Error('ProjectEnvironmentRow.module.css has no rule for the environment row\'s `.action`')
+    expect(parseBlock(action[1] ?? '')).toEqual({ opacity: '1' })
+    // The panel hides a row's menu part on a hovering device. `:where` adds nothing to `.panel`, so that rule has
+    // the specificity of one class; the row attribute and the class outrank it whatever the stylesheet order.
+    const hover = [...css.matchAll(/@media \(hover: hover\) \{([\s\S]*?)\n\}/g)].map(block => block[1]).join('\n')
+    expect(hover).toMatch(/\n\s*\.panel :where\(\[data-session-panel-row\] > \[data-row-part='menu'\]\) \{\s*opacity: 0;\s*\}/)
+  })
+})
+
+describe('ProjectRow.module.css tree line', () => {
+  const projectRule = (selector: string): Record<string, string> => {
+    const match = new RegExp(`(?:^|[{}])\\s*${selectorPattern(selector)}\\s*\\{([^{}]*)\\}`).exec(projectRowCss)
+    if (match === null) throw new Error(`ProjectRow.module.css has no \`${selector}\` rule`)
+    return parseBlock(match[1] ?? '')
+  }
+
+  it('indents child rows beside a single ::before trunk that turns across only on the last folder', () => {
+    expect(projectRule('.child[data-session-panel-row]')).toEqual({
+      'margin-inline-start': '20px',
+      'padding-inline-start': '6px',
+    })
+    expect(projectRule('.child::before')).toMatchObject({
+      'position': 'absolute',
+      'inset-inline-start': '-7px',
+      'top': '0',
+      'bottom': '0',
+      'border-inline-start': '1px solid var(--dsw-alias-border-l3)',
+      'pointer-events': 'none',
+    })
+    expect(projectRule('.child.last::before')).toEqual({
+      'bottom': 'auto',
+      'box-sizing': 'border-box',
+      'width': '7px',
+      'height': '14.5px',
+      'border-block-end': '1px solid var(--dsw-alias-border-l3)',
+      'border-end-start-radius': 'var(--dsw-radius-xs)',
+    })
+    expect(projectRowCss).not.toContain('::after')
   })
 })

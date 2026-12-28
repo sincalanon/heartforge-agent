@@ -6,7 +6,7 @@
 
 本地下载和强更弹窗证据与生产后端联调、视觉验收、已安装应用升级分开记录。运行 [Desktop README](../README.zh.md) 中的命令可生成新的隔离报告。
 
-已安装应用验收可显式启用 `DSH_DESKTOP_UPDATE_JOURNAL_DIR`，使用安装目录树之外、两个版本共同保留的绝对路径。每个主进程将已安装版本、状态转换和人工操作标记刷新到单独的 JSONL 文件。原始诊断和请求数据被排除；存储错误会向上传播。[日志决策](../../../.agents/notes/implemented/testing/2026-09-14-desktop-installed-update-journal.zh.md)定义证据的局限。单元与主入口测试覆盖日志记录；所选版本组合的结果通过[真实安装升级专项手测](#verification-installed)确认。
+已安装应用验收可显式启用 `DSH_DESKTOP_UPDATE_JOURNAL_DIR`，使用安装目录树之外、两个版本共同保留的绝对路径。每个主进程将已安装版本、状态转换和人工操作标记刷新到单独的 JSONL 文件。原始诊断和请求数据被排除；存储错误会向上传播。单元与主入口测试覆盖日志记录；所选版本组合的结果通过[真实安装升级专项手测](#verification-installed)确认。
 
 ## 目录
 
@@ -67,6 +67,8 @@ Host、客户端与 Desktop 产物构建完成后，在 Windows 仓库根目录�
 ## 真实安装升级专项手测
 
 当改动可能影响更新选择、下载、安装、重启或数据保留时，使用本指南。操作者根据受影响的平台和改动选择场景，无需每次提交或发布都跑完整矩阵。agent（智能体）可以为本轮取包、准备临时脚本和本地服务器，并收集证据；这些辅助工具不必纳入仓库维护。最终验收结论由操作者负责。
+
+要对照 Windows 上 Computer Use helper 未启动和正在执行操作时的升级结果，参见 [A → B 安装升级测试 spec](windows-update-cua-helper.md)。
 
 ### 准备本轮验证
 
@@ -129,7 +131,7 @@ Chromium headless shell revision 1228 已安装在忽略目录 `.desktop-build/p
 
 [构建后 Host 场景](fixtures/host-update-qualification.mjs) 使用真实 profile Loader、standard agent 预设、任务服务和 Node 后台进程。它验证排队的轮次／步骤、运行中的模型请求、等待答复的提问／审批、运行／停止中的全局和 agent job、不会取消任务的准入锁定、准入恢复，以及 Host 释放后的检查拒绝。仅模型响应和人工答复使用替身。两个独立调用使用私有 profile 和会话数据并发通过；全部自有 agent、job 和 Host 完成后才写入成功报告。
 
-[Electron 工作区运行器](../scripts/test-workspace-updates.ts) 在私有目录中执行编译后的主入口，使用真实预加载、工作区和独立 Host 进程。它确认首次启动声明，并通过 Electron 输入事件及嵌入式 Windows frame 的 Chromium 调试器输入操作页面按钮。私有应用复用已准备的目标运行时资源。已有 Windows 运行记录中十个场景通过，覆盖菜单反馈、下载失败与重试、独立安装确认、确认期间真实任务创建、推迟安装、强更阻塞和真实 Host 停止超时。普通与强更失败均恢复替代 Host，并要求重新确认安装；恢复不会清除强更策略。分发使用本地服务器，安装被拦截；这些不是签名已安装应用的验证结果。macOS 工作区路径尚未完成验证；这些 Windows 结果不覆盖它。
+[Electron 工作区运行器](../scripts/test-workspace-updates.ts) 在私有目录中启动编译后的主入口、真实预加载、工作区和独立 Host 进程。运行器在隔离配置中跳过引导，使用本地 NSIS 更新源并拦截安装。默认运行的九个场景覆盖菜单反馈、下载失败与重试、安装确认、推迟安装、强更阻塞、Host 停止超时及恢复。单独执行 `pnpm exec tsx apps/desktop/scripts/test-workspace-updates.ts --confirmation-race` 运行第十个场景。它在空闲重启确认框打开后向真实 Host 入队任务，验证用户确认一次后安装器仅被调用一次。该场景已在 macOS 上通过，未验证签名安装或 Windows 运行结果。
 
 [Windows 验签运行器](../scripts/test-windows-update-signature.mjs) 使用已安装的 electron-builder 元数据生成器和 `NsisUpdater` 验签器，输入为公开发布证书和真实可执行文件。发布者属性匹配时通过；同一有效签名在预期发布者不同时被拒绝，未签名可执行文件也被拒绝。缺少发布者的负对照确认验签被跳过。单元回归覆盖 DN 转义、不完整身份，以及显式或宿主默认 Windows 目标；移除发布者配置会使两条元数据用例失败。此检查不下载、安装或签名产物。
 

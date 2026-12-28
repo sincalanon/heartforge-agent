@@ -1,12 +1,11 @@
 import { Context } from '@deepseek-ai/cordis'
 import ForgeService, { changeRequestKey } from '@deepseek-ai/dsh-experimental-forge'
 import type {
-  ChangeRequestKey, ChangeRequestRef, ChangeRequestSnapshot, ForgeActionFailure, ForgeFailure, ForgeProvider, ForgeReadiness,
-  ForgeRepository,
+  ChangeRequestRef, ChangeRequestSnapshot, ForgeActionProvider, ForgeCodeProvider, ForgeFailure, ForgeProvider, ForgeReadiness,
+  ForgeRepository, ForgeStatusProvider,
 } from '@deepseek-ai/dsh-experimental-forge'
 import { createAssistantMessage, createToolResultMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session-store'
-import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { GH_COMMANDS } from '@deepseek-ai/dsh-experimental-forge-github/src/commands.ts'
@@ -14,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import ForgeSessionService from '../src/index.ts'
 import type { Config, ForgeCommandRule } from '../src/index.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 /**
  * A rule with reference commands only, no JSON URL members, and no options: `tea pulls checkout <url>` names the pull
@@ -99,7 +98,7 @@ export class FakeProvider implements ForgeProvider {
   /** Every fetch batch in call order. */
   readonly fetches: (readonly number[])[] = []
   /** Replaces the head lookup when set. */
-  findImpl: ((branch: string, signal: AbortSignal) => Promise<readonly ChangeRequestRef[]>) | undefined
+  findImpl: ((branch: string, signal: AbortSignal) => Promise<readonly ChangeRequestRef[] | ForgeFailure>) | undefined
 
   repositoryFromRemote(url: string): ForgeRepository | undefined {
     const match = /^fake\.test:([^/]+)\/([^/]+?)(?:\.git)?$/.exec(url)
@@ -115,12 +114,7 @@ export class FakeProvider implements ForgeProvider {
     return `https://fake.test/${ref.repository.owner}/${ref.repository.name}/pull/${ref.number}`
   }
 
-  fetch(refs: readonly ChangeRequestRef[]): Promise<ReadonlyMap<ChangeRequestKey, ChangeRequestSnapshot | ForgeFailure>> {
-    this.fetches.push(refs.map(ref => ref.number))
-    return Promise.resolve(new Map(refs.map(ref => [changeRequestKey(ref), snapshot(ref)])))
-  }
-
-  findByHead(repository: ForgeRepository, branch: string, signal: AbortSignal): Promise<readonly ChangeRequestRef[]> {
+  findByHead(repository: ForgeRepository, branch: string, signal: AbortSignal): Promise<readonly ChangeRequestRef[] | ForgeFailure> {
     this.lookups.push({ repository, branch, signal })
     if (this.findImpl !== undefined) return this.findImpl(branch, signal)
     return Promise.resolve(this.heads.get(branch) ?? [])
@@ -130,24 +124,22 @@ export class FakeProvider implements ForgeProvider {
     return Promise.resolve({ state: 'ready', message: null, signIn: null })
   }
 
-  markReady(): Promise<ForgeActionFailure | undefined> {
-    return Promise.resolve(undefined)
+  readonly status: ForgeStatusProvider = {
+    fetch: (refs) => {
+      this.fetches.push(refs.map(ref => ref.number))
+      return Promise.resolve(new Map(refs.map(ref => [changeRequestKey(ref), snapshot(ref)])))
+    },
   }
 
-  merge(): Promise<ForgeActionFailure | undefined> {
-    return Promise.resolve(undefined)
+  readonly actions: ForgeActionProvider = {
+    markReady: () => Promise.resolve(undefined),
+    merge: () => Promise.resolve(undefined),
   }
 
-  diff(): Promise<string | ForgeFailure> {
-    return Promise.resolve('')
-  }
-
-  fileText(): Promise<string | ForgeFailure> {
-    return Promise.resolve('')
-  }
-
-  fileUrl(ref: ChangeRequestRef, commit: string, path: string): string {
-    return `https://fake.test/${ref.repository.owner}/${ref.repository.name}/blob/${commit}/${path}`
+  readonly code: ForgeCodeProvider = {
+    diff: () => Promise.resolve(''),
+    fileText: () => Promise.resolve(''),
+    fileUrl: (ref, commit, path) => `https://fake.test/${ref.repository.owner}/${ref.repository.name}/blob/${commit}/${path}`,
   }
 }
 
@@ -163,7 +155,8 @@ export interface Bench {
 }
 
 /**
- * Mount the Session store, projections, `forge` with a {@link FakeProvider}, and `forgeSession` with command rules.
+ * Mount the Session store, Memory Session data, projections, `forge` with a {@link FakeProvider}, and `forgeSession`
+ * with command rules.
  * @param config - `forgeSession` configuration.
  * @param rules - command rules registered once the service is ready.
  * @returns the context, the provider, one live Session, and the service fiber.
@@ -171,7 +164,7 @@ export interface Bench {
 export async function bench(config: Config = {}, rules: readonly ForgeCommandRule[] = [GH_COMMANDS]): Promise<Bench> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
-  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(ForgeService, { activeIntervalMs: 1_000, idleIntervalMs: 60_000, maxBackoffMs: 60_000, fetchTimeoutMs: 1_000 })
   const provider = new FakeProvider()

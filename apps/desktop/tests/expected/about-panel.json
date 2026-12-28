@@ -50,5 +50,31 @@
       "copyright": "",
       "iconPath": "<app icon>"
     }
+  },
+  "linux:zh-CN": {
+    "menu": [
+      { "label": "关于 Heartforge Agent" },
+      { "type": "separator" }
+    ],
+    "options": {
+      "applicationName": "Heartforge Agent",
+      "applicationVersion": "1.0.0",
+      "version": "",
+      "copyright": "",
+      "iconPath": "<app icon>"
+    }
+  },
+  "linux:en-US": {
+    "menu": [
+      { "label": "About Heartforge Agent" },
+      { "type": "separator" }
+    ],
+    "options": {
+      "applicationName": "Heartforge Agent",
+      "applicationVersion": "1.0.0",
+      "version": "",
+      "copyright": "",
+      "iconPath": "<app icon>"
+    }
   }
 }

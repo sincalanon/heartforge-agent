@@ -25,6 +25,7 @@ const messageOf = (error: unknown): string => error instanceof Error ? error.mes
 
 interface Evaluation {
   settled: boolean
+  controller: AbortController
   completion: Promise<ReturnType<typeof readProgramResult>> | undefined
   data: ProgramBootData
   spec: PtcRunSpec
@@ -78,7 +79,7 @@ export class ProgramWorker {
     this.unregister = processes.register(policy, () => this.dispose())
   }
 
-  private get retainsState(): boolean { return this.stateLost !== undefined }
+  private get hasStateOwner(): boolean { return this.stateLost !== undefined }
 
   /** Reject reuse until the previous evaluation and required cleanup settle. */
   assertIdle(): void {
@@ -107,7 +108,7 @@ export class ProgramWorker {
   }
 
   private message(message: string): string {
-    return this.retainsState ? `${message}; retained variables were cleared` : message
+    return this.hasStateOwner ? `${message}; retained variables were cleared` : message
   }
 
   private async evaluate(spec: PtcRunSpec, bindings: Map<string, PtcBindingNamespace>): Promise<PtcRunResult> {
@@ -130,22 +131,24 @@ export class ProgramWorker {
       evaluation.finish({ kind: 'timeout', message }, undefined, evaluation.completion === undefined)
     }, spec.timeoutMs)
     const onAbort = (): void => {
-      evaluation.finish({ kind: 'abort', message: this.retainsState ? 'execution canceled' : messageOf(spec.signal?.reason) }, undefined, evaluation.completion === undefined)
+      evaluation.finish({ kind: 'abort', message: this.hasStateOwner ? 'execution canceled' : messageOf(spec.signal?.reason) }, undefined, evaluation.completion === undefined)
     }
     const evaluation: Evaluation = {
       settled: false,
+      controller: new AbortController(),
       completion: undefined,
       data: {
-        code: '', programFormat: this.mode.format, retainsState: this.retainsState,
+        code: '', programFormat: this.mode.format, retainsState: this.hasStateOwner,
         ...this.pendingInitialization === undefined ? {} : { initialization: this.pendingInitialization },
         maxOutputBytes: this.config.maxOutputBytes,
         discardCompletion: spec.discardCompletion === true,
+        ...this.config.disableNodeApi ? { disableNodeApi: true } : {},
         namespaces: [...bindings.values()].map(binding => ({
           global: binding.global, names: Object.keys(binding.functions), ...binding.errorClass ? { errorClass: binding.errorClass } : {},
         })),
       },
       spec, bindings, pending: 0, pendingBytes: 0,
-      invoke: AsyncLocalStorage.bind((binding, args) => invokeBinding(binding, args, image => this.registerImage(image))),
+      invoke: AsyncLocalStorage.bind((binding, args, signal) => invokeBinding(binding, args, signal, image => this.registerImage(image))),
       truncateOutput: () => {
         ledger.truncated = true
         const channel = this.channel
@@ -165,15 +168,16 @@ export class ProgramWorker {
         evaluation.settled = true
         clearTimeout(timer)
         spec.signal?.removeEventListener('abort', onAbort)
+        evaluation.controller.abort(error?.message ?? 'evaluation settled')
         const initializationIncomplete = this.pendingInitialization !== undefined
         if (initializationIncomplete && error?.kind === 'exception') error = { ...error, message: this.message(error.message) }
         const cleanup = async (): Promise<PtcRunResult> => {
           const interrupted = error?.kind === 'timeout' || error?.kind === 'abort'
-          let preserved = this.retainsState && !initializationIncomplete && !discard
+          let preserved = this.hasStateOwner && !initializationIncomplete && !discard
           if (preserved && interrupted) preserved = await this.interruptEvaluation(evaluation)
           let drained = true
           if (!preserved) drained = await this.terminate()
-          if (interrupted && this.retainsState && error) {
+          if (interrupted && this.hasStateOwner && error) {
             error = { ...error, message: `${error.message}; retained variables were ${preserved ? 'preserved' : 'cleared'}` }
           }
           const completed = error ? ledger.failure(output, error) : ledger.success(output, value)
@@ -370,7 +374,7 @@ export class ProgramWorker {
         if (evaluation.settled) throw new Error('PTC evaluation ended before the binding completed')
         const functions = evaluation.bindings.get(global)?.functions
         const fn = functions !== undefined && Object.hasOwn(functions, name) ? functions[name] : undefined
-        if (!this.mode.retainsState && typeof fn !== 'function') return refuse('program requested an undeclared binding')
+        if (!this.hasStateOwner && typeof fn !== 'function') return refuse('program requested an undeclared binding')
         const args = decodePtcJsonWire(wire)
         if (args === undefined) return refuse('binding arguments must be lossless JSON')
         const bytes = Buffer.byteLength(JSON.stringify(wire))
@@ -381,7 +385,7 @@ export class ProgramWorker {
         evaluation.pendingBytes += bytes
         let value
         try {
-          value = await evaluation.invoke(fn, args)
+          value = await evaluation.invoke(fn, args, evaluation.controller.signal)
         } catch (error) {
           // oxlint-disable-next-line typescript/no-unnecessary-condition -- The evaluation may settle while the binding is pending.
           if (evaluation.settled) throw new Error('PTC evaluation ended before the binding completed')

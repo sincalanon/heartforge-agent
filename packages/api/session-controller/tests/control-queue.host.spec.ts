@@ -13,7 +13,7 @@ import {
 } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'fixture': { kind: 'fixture' } & ContextFormed
   }
@@ -113,10 +113,15 @@ describe('Session control Inbox projection', () => {
 
     inbox.append('next-turn', pending)
 
+    // The first driven event publishes every client-visible unit once; the inbox entry carries the replacement.
     await expect(iterator.next()).resolves.toMatchObject({
       value: {
         type: 'projection',
-        changes: [{ key: 'inbox', val: { 'next-turn': [{ id: pending.id }], 'next-step': [] } }],
+        seq: 0,
+        changes: [
+          { key: 'modelSelection', val: { lastUsed: null, next: null } },
+          { key: 'inbox', val: { 'next-turn': [{ id: pending.id }], 'next-step': [] } },
+        ],
       },
     })
 

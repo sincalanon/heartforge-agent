@@ -18,8 +18,8 @@ permissions: {}
 env:
   PRIMARY_NODE_VERSION: '^24.22.3'
   DSH_TELEMETRY_DISABLED: '1'
-  # Experimental TypeScript compiler switch (docs/development.md#typescript-project-layout).
-  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: ${{ vars.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER }}
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
 
 jobs:
   publish:
@@ -48,8 +48,11 @@ jobs:
 
   internal:
     name: internal plugin compatibility
+    # TODO(plugin-compat-internal): Disabled while the GitLab service account cannot read the
+    # plugin repositories; publish-internal skips with it. Remove the leading `false &&` to re-enable.
     if: >-
-      github.event_name == 'workflow_run'
+      false
+      && github.event_name == 'workflow_run'
       && github.event.workflow_run.event == 'pull_request'
       && !contains(fromJSON('["skipped", "cancelled", "action_required"]'), github.event.workflow_run.conclusion)
     # Admits only the default branch and holds the plugin index secrets.

@@ -63,7 +63,9 @@ const DUPLICATE_SAFE_PACKAGES: readonly string[] = [
   '@deepseek-ai/dsh-typert-protocol',
   '@deepseek-ai/dsh-util-code-language',
   '@deepseek-ai/dsh-util-crypto',
+  '@deepseek-ai/dsh-util-text-detection',
   '@deepseek-ai/dsh-util-text-search',
+  '@deepseek-ai/dsh-util-text-secrets',
   '@deepseek-ai/dsh-util-values',
 ]
 
@@ -79,9 +81,11 @@ const SAFE_HOST_DEPENDENCY_EXPORTS = {
   // Pure rendering of the caller's own value; no shared class identity or module state.
   '@deepseek-ai/dsh-error': ['errorMessage'],
   // Each consumer defines its own file operations over its own registry instance; nothing shares identity.
-  '@deepseek-ai/dsh-fs-env': ['EnvironmentFiles'],
+  '@deepseek-ai/dsh-fs-exec-host': ['ExecHostFiles'],
   // Builds a dispatcher from the resolved proxy policy; the caller owns and closes it.
   '@deepseek-ai/dsh-http-proxy': ['createRouteDispatcher'],
+  // Stateless host metadata reads over node:os and fixed system commands; each call owns its child processes.
+  '@deepseek-ai/dsh-host-environment': ['collectEnvironment'],
   // Only read the caller's Context or make structural calls on the caller's launch snapshot; the fallback creates a
   // plain object on the spot, and neither function checks class identity or keeps module state.
   '@deepseek-ai/dsh-launch-environment': ['launchEnvironmentOf', 'launchedThroughSsh'],
@@ -96,6 +100,8 @@ const SAFE_HOST_DEPENDENCY_EXPORTS = {
   // Messages and assembled blocks are plain data. Each caller owns its assembler.
   '@deepseek-ai/dsh-llm': ['BlockAssembler', 'callConfigEquals', 'createUserMessage'],
   '@deepseek-ai/dsh-session-format': ['sessionFormatLogFilename'],
+  // A string constant: the error code a kernel read reports for an unregistered state key.
+  '@deepseek-ai/dsh-session-data': ['SESSION_STATE_UNREGISTERED'],
   '@deepseek-ai/dsh-storage-domain': ['defineDomain'],
   '@deepseek-ai/dsh-timeout': ['MAX_TIMER_DELAY_MS'],
   // Both operate only on the caller's subprocess service and handle; the module memoizes only the binary path.
@@ -105,16 +111,17 @@ const SAFE_HOST_DEPENDENCY_EXPORTS = {
 
 /** Runtime exports that require every consumer to resolve the provider's shared peer instance. */
 const PEER_REQUIRED_HOST_EXPORTS = {
-  // Agent notifications must use the installed Agent and scope dispatch implementation; a side conversation's
-  // setup installs model selection into the installed Agent scope.
-  '@deepseek-ai/dsh-agent': ['emitAgentEvent', 'installModelSelection'],
+  // A native group registers its children in the running Loader’s entry tree.
+  '@deepseek-ai/cordis-plugin-loader': ['Group'],
+  // Agent notifications must use the installed Agent and scope dispatch implementation.
+  '@deepseek-ai/dsh-agent': ['emitAgentEvent'],
+  // Task declarations and selection use the profile's installed auxiliary service.
+  '@deepseek-ai/dsh-auxiliary-model': ['AuxiliaryModel'],
   // File queries and launches use the Host's installed desktop integration.
   '@deepseek-ai/dsh-native-command': [
     'canOpenNativePath', 'nativeFileManager', 'nativeFileApplications', 'openNativeFileApplication',
     'openNativeAssociatedPath', 'revealNativePath',
   ],
-  // Profile settings must match the installed Node provider's configuration schema.
-  '@deepseek-ai/dsh-ptc-runtime-node/configuration': ['resolvePersistentExecution'],
   // CUA mounts the installed provider and shares registry error classes with PTC.
   '@deepseek-ai/dsh-ptc-runtime-node': ['default'],
   '@deepseek-ai/dsh-tool-registry-ptc': ['PtcToolRegistry'],
@@ -126,11 +133,14 @@ const PEER_REQUIRED_HOST_EXPORTS = {
   '@deepseek-ai/dsh-error': ['HarnessError'],
   // The Remote plugin uses the injected credential service; its key helper follows that peer.
   '@deepseek-ai/dsh-credentials': ['credentialKey'],
-  // `instanceof` checks need the translator's own class instance.
-  '@deepseek-ai/dsh-experimental-translator': ['TranslationError'],
-  // Stateless; a safe classification would turn the forge panel's forge and worktree peers into dependencies.
+  // The two login issuers share the directory's display fields and requested browser hints.
+  '@deepseek-ai/dsh-device-hub/identity': ['newDeviceId', 'readBrowserDeviceDetails', 'BROWSER_DEVICE_HINTS'],
+  // The controller shares the installed translator's error identity and provider migration rules.
+  '@deepseek-ai/dsh-experimental-translator': ['default', 'TranslationError'],
+  // Stateless; a safe classification would turn the forge panel's forge peer into a dependency.
   '@deepseek-ai/dsh-experimental-forge': ['changeRequestKey'],
-  '@deepseek-ai/dsh-experimental-worktree': ['generatedWorktreeName', 'CREATED_RECORD', 'createdWorktreeSchema'],
+  // `instanceof` checks need the worktree service's own class instance.
+  '@deepseek-ai/dsh-experimental-worktree': ['WorktreeError'],
   // Stateless; the injected WebServer remains a peer. The adaptive directory picker's boot resolution hands only a
   // scalar address text to isLoopbackHost, a pure predicate; it shares no WebServer instance through it.
   '@deepseek-ai/dsh-host-webserver': ['isLoopbackHost', 'normalizeBindAddress'],
@@ -144,10 +154,10 @@ const PEER_REQUIRED_HOST_EXPORTS = {
   '@deepseek-ai/dsh-fs': ['FsError'],
   '@deepseek-ai/dsh-scope': ['carrierKeyOf', 'createScope', 'scopeChainOf', 'scopeOf', 'scopeTarget'],
   // The DeepSeek chat importer writes its seed header with the installed Session format version.
-  // The side conversation's fork seed and offsets follow the installed Session log's event validation.
+  // The side conversation's log offsets follow the installed Session log's event validation.
   // The Session Store declares the definition package as a peer: it checks, folds, and forks logs with the installed copy.
   '@deepseek-ai/dsh-session': [
-    'SESSION_FORMAT_VERSION', 'SessionLogOffset', 'buildForkSeed',
+    'SESSION_FORMAT_VERSION', 'SessionLogOffset',
     'MESSAGE_PROJECTION_EVENT_TYPES', 'SessionSeq', 'assertSourceEventReferences', 'checkSessionLog',
     'deriveEventMessage', 'needsInheritedSeedMarker', 'validateSessionEventData', 'validateSurfaceMetadata',
   ],

@@ -28,7 +28,7 @@ parallel<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K,
 
 **返回值**：一个 Promise，在所有监听器均已完成后兑现。
 
-[源码](../../vendor/cordis/src/events.ts#L49)
+[源码](../../vendor/cordis/src/events.ts)
 
 ### ctx.emit(name, ...args)
 
@@ -55,7 +55,7 @@ emit<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K, ...
 - `name`：事件名称。
 - `args`：传递给每个监听器的参数。
 
-[源码](../../vendor/cordis/src/events.ts#L63)
+[源码](../../vendor/cordis/src/events.ts)
 
 ### ctx.serial(name, ...args)
 
@@ -78,7 +78,7 @@ serial<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K, .
 
 **返回值**：第一个提前终止值（非 null、非 false 且非 undefined）；如果没有，则不返回此类值。
 
-[源码](../../vendor/cordis/src/events.ts#L73)
+[源码](../../vendor/cordis/src/events.ts)
 
 ### ctx.bail(name, ...args)
 
@@ -101,7 +101,7 @@ bail<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K, ...
 
 **返回值**：第一个提前终止值（非 null、非 false 且非 undefined）；如果没有，则不返回此类值。
 
-[源码](../../vendor/cordis/src/events.ts#L83)
+[源码](../../vendor/cordis/src/events.ts)
 
 ### ctx.waterfall(name, ...args)
 
@@ -129,7 +129,7 @@ waterfall<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K
 
 **返回值**：最外层监听器的返回值。
 
-[源码](../../vendor/cordis/src/events.ts#L96)
+[源码](../../vendor/cordis/src/events.ts)
 
 ### ctx.on(name, listener, options?)
 
@@ -139,21 +139,21 @@ waterfall<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K
  *
  * @param name — the event name to listen for.
  * @param listener — called with the dispatch arguments.
- * @param options — listener options; a boolean is shorthand for `prepend`.
+ * @param options — listener options.
  * @returns a disposer removing the listener; `true` if it was still registered.
  */
-on<K extends keyof Events>(name: K, listener: Events[K], options?: boolean | EventOptions): () => boolean
+on<K extends keyof Events>(name: K, listener: Events[K], options?: EventOptions): () => boolean
 ```
 
 注册一个归当前 fiber 所有的事件监听器。
 
 - `name`：要监听的事件名称。
 - `listener`：使用分发参数调用的监听器。
-- `options`：监听器选项；布尔值可作为 `prepend` 的简写。
+- `options`：监听器选项。
 
 **返回值**：一个用于移除监听器的资源释放函数；如果调用该函数时监听器仍处于注册状态，则返回 `true`。
 
-[源码](../../vendor/cordis/src/events.ts#L107)
+[源码](../../vendor/cordis/src/events.ts)
 
 ### ctx.once(name, listener, options?)
 
@@ -163,21 +163,21 @@ on<K extends keyof Events>(name: K, listener: Events[K], options?: boolean | Eve
  *
  * @param name — the event name to listen for.
  * @param listener — called at most once with the dispatch arguments.
- * @param options — listener options; a boolean is shorthand for `prepend`.
+ * @param options — listener options.
  * @returns a disposer removing the listener; `true` if it was still registered.
  */
-once<K extends keyof Events>(name: K, listener: Events[K], options?: boolean | EventOptions): () => boolean
+once<K extends keyof Events>(name: K, listener: Events[K], options?: EventOptions): () => boolean
 ```
 
 与 `on()` 相同，但监听器在首次调用后会自行注销。
 
 - `name`：要监听的事件名称。
 - `listener`：使用分发参数调用，最多调用一次。
-- `options`：监听器选项；布尔值可作为 `prepend` 的简写。
+- `options`：监听器选项。
 
 **返回值**：一个用于移除监听器的资源释放函数；如果调用该函数时监听器仍处于注册状态，则返回 `true`。
 
-[源码](../../vendor/cordis/src/events.ts#L116)
+[源码](../../vendor/cordis/src/events.ts)
 
 ## EventOptions
 
@@ -193,7 +193,7 @@ interface EventOptions {
 }
 ```
 
-[源码](../../vendor/cordis/src/events.ts#L122)
+[源码](../../vendor/cordis/src/events.ts)
 
 ## DispatchMode
 
@@ -213,4 +213,4 @@ interface EventOptions {
 type DispatchMode = 'emit' | 'parallel' | 'serial' | 'bail' | 'waterfall'
 ```
 
-[源码](../../vendor/cordis/src/events.ts#L37)
+[源码](../../vendor/cordis/src/events.ts)

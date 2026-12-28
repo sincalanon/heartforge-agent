@@ -6,7 +6,7 @@ import { describe, expect, expectTypeOf, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { AgentModel, modelSelectionProjectionDefinition, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { MemorySessionDataService, createUnpublishedSession, mountAgentLoopTestDependencies, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createUnpublishedSession, mountAgentLoopTestDependencies, unsupportedInbox, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { HarnessError, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -34,11 +34,11 @@ function fakeParent(id = 'parent-1'): Agent {
 }
 
 const ALL_CAPS: SubagentCapabilities = {
-  agentOptions: true, agentPreset: true, outputSchema: true,
+  agentOptions: true, agentPreset: true,
   depthLimit: true,
 }
 const NO_CAPS: SubagentCapabilities = {
-  agentOptions: false, agentPreset: false, outputSchema: false,
+  agentOptions: false, agentPreset: false,
   depthLimit: false,
 }
 
@@ -82,7 +82,7 @@ async function service(withAgents = true): Promise<{ ctx: Context; subagents: Su
   const ctx = new Context()
   if (withAgents) {
     await mountAgentLoopTestDependencies(ctx)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
   } else {
     await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
@@ -135,9 +135,8 @@ describe('SubagentRuntime', () => {
   ] as const)('rejects a %s provider changed to %s during directory resolution', async (kind, replacementKind) => {
     const { ctx, subagents } = await service()
     const external = new StubProvider('changing')
-    const prepare = vi.fn(async () => ({}))
     const provider: SubagentProvider = kind === 'external' ? external : {
-      name: 'changing', inheritsParentContext: false, capabilities: ALL_CAPS, prepareContinuable: prepare,
+      name: 'changing', inheritsParentContext: false, capabilities: ALL_CAPS, continuable: true,
     }
     const unregister = subagents.registerProvider(provider)
     const parent = await ctx.agents.create({
@@ -152,7 +151,6 @@ describe('SubagentRuntime', () => {
       return ensure(...args)
     })
     const replacement = new StubProvider('changing')
-    const replacementPrepare = vi.fn(async () => ({}))
     const pending = subagents.startActivation({
       ...baseRequest(), provider: 'changing', parent: parent.agent, label: 'changing', delivery: 'caller',
     })
@@ -161,14 +159,12 @@ describe('SubagentRuntime', () => {
       await entered.promise
       unregister()
       if (replacementKind !== 'removed') subagents.registerProvider(replacementKind === 'external' ? replacement : {
-        name: 'changing', inheritsParentContext: false, capabilities: ALL_CAPS, prepareContinuable: replacementPrepare,
+        name: 'changing', inheritsParentContext: false, capabilities: ALL_CAPS, continuable: true,
       })
       release.resolve(undefined)
       await rejection
       expect(external.startCount).toBe(0)
-      expect(prepare).not.toHaveBeenCalled()
       expect(replacement.startCount).toBe(0)
-      expect(replacementPrepare).not.toHaveBeenCalled()
       expect(ctx.agents.list()).toEqual([parent.agent])
       await expect(subagents.waitForTreeWork(parent.agent)).resolves.toBe(false)
     } finally {
@@ -197,11 +193,11 @@ describe('SubagentRuntime', () => {
       childCreatedAt: 1,
       mode: 'one-shot',
     })
-    expect(ctx.sessionProjections.snapshot(parent).values.subagentCatalog).toHaveLength(1)
+    expect(ctx.sessionProjections.getProjections(parent).values.subagentCatalog).toHaveLength(1)
 
     await fiber.dispose()
 
-    expect(ctx.sessionProjections.snapshot(parent).values.subagentCatalog).toBeUndefined()
+    expect(ctx.sessionProjections.getProjections(parent).values.subagentCatalog).toBeUndefined()
   })
 
   it('registers, looks up, starts, and removes providers', async () => {
@@ -308,13 +304,14 @@ describe('SubagentRuntime', () => {
         model: new AgentModel(() => projection.stateOf(session), session, options),
         inbox: unsupportedInbox(),
         cancel() {}, whenIdle: async () => {}, runMaintenance: unused,
+        wake: () => {},
         send: unused, followup: unused, steer: unused, inject: unused,
       }
     }
     const root = await idleAgent('no-llm-root')
     const child = await idleAgent('no-llm-child')
-    await ctx.agents.register(root)
-    await ctx.agents.register(child)
+    await registerTestAgent(ctx, root)
+    await registerTestAgent(ctx, child)
     bindSubagentActivation(ctx, child, root)
     try {
       expect(ctx.get('llm')).toBeUndefined()
@@ -344,7 +341,6 @@ describe('SubagentRuntime', () => {
 
   it.each([
     ['agentOptions', { agentOptions: { model: 'child-model' } }],
-    ['outputSchema', { outputSchema: { type: 'object', properties: {} } }],
     ['depthLimit', { maxDepth: 1 }],
   ] as const)('rejects unsupported %s before provider startup', async (_capability, override) => {
     const { subagents } = await service()
@@ -372,14 +368,12 @@ describe('SubagentRuntime', () => {
     expect(ctx.agents.get(brandString<SessionId>('reserved-child'))).toBeUndefined()
   })
 
-  it('validates depth and schema semantics before provider startup', async () => {
+  it('validates depth before provider startup', async () => {
     const { subagents } = await service()
     const provider = new StubProvider('strong')
     subagents.registerProvider(provider)
     await expect(start(subagents, 'strong', baseRequest({ maxDepth: -1 })))
       .rejects.toThrow('non-negative safe integer')
-    await expect(start(subagents, 'strong', baseRequest({ outputSchema: { type: 'string' } as never })))
-      .rejects.toThrow()
     expect(provider.startCount).toBe(0)
     expect(() => { assertSubagentMaxDepth(undefined) }).not.toThrow()
   })
@@ -602,6 +596,8 @@ describe('subagent descriptors', () => {
     expect(foldSubagentDescriptor([event(current), event(historical)])).toEqual(current)
     expect(foldSubagentDescriptor([event({ ...historical, toolFilter: { deny: ['bash'] } })]))
       .toMatchObject({ toolFilter: { deny: ['bash'] } })
+    const restricted = { ...historical, toolFilter: { allow: [], deny: ['bash'] } }
+    expect(foldSubagentDescriptor([event(restricted)])).toStrictEqual(restricted)
     expect(foldSubagentDescriptor([event({ ...current, version: SUBAGENT_DESCRIPTOR_VERSION + 1 }), event(historical)]))
       .toBeUndefined()
   })
@@ -692,6 +688,27 @@ describe('subagent descriptors', () => {
       label: 'l',
       toolFilter: { except: ['bash'] },
     }, 'toolFilter has unknown field "except"'],
+    ['unknown filter field before invalid list items', {
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      label: 'child',
+      toolFilter: { allow: [2], extra: true },
+    }, 'toolFilter has unknown field "extra"'],
+    ['unknown payload field before an unknown filter field', {
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      label: 'child',
+      extra: true,
+      toolFilter: { except: true },
+    }, 'payload has unknown field "extra"'],
+    ['missing label before an unknown filter field', {
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      toolFilter: { except: true },
+    }, 'label must be a string'],
     ['empty tool filter', {
       version: SUBAGENT_DESCRIPTOR_VERSION,
       mode: 'continuable',
@@ -714,7 +731,9 @@ describe('subagent descriptors', () => {
       toolFilter: { deny: [7] },
     }, 'toolFilter.deny must be an array of strings'],
   ])('rejects a malformed persisted descriptor: %s', (_case, data, detail) => {
-    expect(() => foldSubagentDescriptor([event(data)])).toThrow(detail)
+    expect(() => foldSubagentDescriptor([event(data)])).toThrow(expect.objectContaining({
+      code: 'NOT_RESUMABLE', message: `persisted subagent descriptor ${detail}`,
+    }))
   })
 })
 

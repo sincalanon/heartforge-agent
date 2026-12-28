@@ -12,12 +12,13 @@ import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
 import type SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
-import { validateSessionLog } from '@deepseek-ai/dsh-session-store'
+import { Session, validateSessionLog } from '@deepseek-ai/dsh-session-store'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionCache, { checkpointRecord, projectionCacheDomainSpec } from '@deepseek-ai/dsh-session-projection-cache'
 import type { CheckpointRecord } from '@deepseek-ai/dsh-session-projection-cache'
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite'
+import SqliteSessionSearch from '@deepseek-ai/dsh-session-search-sqlite'
 import * as SessionStatsPlugin from '@deepseek-ai/dsh-session-stats'
 import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import * as SessionTurnOutlinePlugin from '@deepseek-ai/dsh-session-turn-outline'
@@ -82,13 +83,18 @@ export interface ListReport {
   readonly memory: CorpusMemory
 }
 
-/** Search report: the first search builds the in-memory index; the second reuses it. */
+/**
+ * Search report: the first search answers from the part of the index built within its wait, the build then
+ * finishes in the background, and a second query runs over the complete index.
+ */
 export interface SearchReport {
   readonly mode: 'search'
   readonly bootMs: number
   readonly firstMs: number
+  /** From the first search until a search reports that it covered every stored Session. */
+  readonly completeMs: number
   readonly repeatMs: number
-  readonly cpu: PhaseCpu
+  readonly cpu: PhaseCpu & { readonly completeMs: number }
   readonly firstItems: number
   readonly repeatItems: number
   readonly memory: CorpusMemory
@@ -137,18 +143,20 @@ async function mountHost(root: string): Promise<{ readonly ctx: Context; readonl
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'zstd' })
+  // The shipped search row reads Sessions through ctx.sessionPersistence and indexes them at the first search.
+  await ctx.plugin(SqliteSessionSearch, { indexPath: join(root, 'search-index.sqlite'), warmup: false })
   await ctx.plugin(Storage)
   await ctx.plugin(StorageJson, { root: join(root, 'storages') })
   await ctx.plugin(StorageDomain, { backend: 'json' })
   await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 200, writeIntervalMs: 5_000 })
-  // Content search is opt-in; enabled deployments defer the in-memory index to the first search.
-  await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
+  // Shipped profiles keep the session-query index closed; content search uses ctx.sessionSearch.
+  await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' })
   await ctx.sessionProjections.register(agentPresetProjectionDefinition)
   await ctx.plugin(SessionTitleService, { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80 })
   await ctx.plugin(SessionStatsPlugin)
   await ctx.plugin(SessionTurnOutlinePlugin)
   await ctx.plugin(TokenMeter)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   // Transport, upload, model-default, and Workspace services are outside every measured path.
   const dispose = (): void => {}
   ctx.provide('typert', {
@@ -202,13 +210,17 @@ async function prepareAnchors(root: string, anchors: readonly number[]): Promise
       const log = await writer.author(anchor)
       // Replay validation, as in `sessionQuery.readSession`, rejects an invalid authored body before any write.
       validateSessionLog(header, log, SessionLogOffset(0), undefined, currentSessionMessageProjections)
-      // The production cold-read write-back folds each shared body once.
-      host.ctx.sessionProjectionCache.coldSnapshot(header, SessionLogOffset(0), log)
+      // Store each shared body through the fold directory's JSONL provider, then fold it once and write its checkpoint.
+      const data = await host.ctx.sessionData.create(header, { seed: log })
+      await data.flush()
+      const session = Session.fromData(data, { mode: 'restore' })
+      await host.ctx.sessionProjectionCache.write(session)
+      await data.close()
       facts.set(anchor, await writer.saveBody(join(root, 'bodies'), anchor))
     }
-    // Write-backs are fire-and-forget; the cache serves a record only after it is durable.
+    // The cache serves a record only after it is durable.
     const deadline = performance.now() + SEED_DRAIN_TIMEOUT_MS
-    while (anchors.some(anchor => host.ctx.sessionProjectionCache.cachedSnapshot(anchorHeader(anchor)) === undefined)) {
+    while (anchors.some(anchor => host.ctx.sessionProjections.getProjectionsFromCache(anchorHeader(anchor)) === undefined)) {
       if (performance.now() > deadline) throw new Error('projection-cache write-back did not become durable')
       await scheduler.wait(20)
     }
@@ -306,6 +318,23 @@ async function measureList(root: string, expected: number): Promise<ListReport> 
   }
 }
 
+/** Interval between completeness checks while the search index finishes its build. */
+const COMPLETE_POLL_MS = 100
+
+/** Read one streamed Session search to its `done` frame. */
+async function search(
+  controller: SessionController,
+  query: string,
+  signal: AbortSignal,
+): Promise<{ readonly items: number; readonly complete: boolean }> {
+  let items = 0
+  for await (const frame of controller.searchStream({ query, archived: 'include' }, signal)) {
+    if (frame.type === 'matches') items += frame.items.length
+    else return { items, complete: frame.complete }
+  }
+  throw new Error('Session search ended without a done frame')
+}
+
 async function measureSearch(root: string): Promise<SearchReport> {
   const started = performance.now()
   const cpuStarted = cpuMs()
@@ -314,23 +343,35 @@ async function measureSearch(root: string): Promise<SearchReport> {
     const booted = performance.now()
     const cpuBooted = cpuMs()
     const signal = new AbortController().signal
-    const first = await controller.search({ query: SEARCH_QUERIES[0] }, signal)
+    const first = await search(controller, SEARCH_QUERIES[0], signal)
     const firstDone = performance.now()
     const cpuFirstDone = cpuMs()
-    const repeated = await controller.search({ query: SEARCH_QUERIES[1] }, signal)
+    // The build continues behind the first answer; poll until a search covers every stored Session.
+    let complete = first.complete
+    while (!complete) {
+      await scheduler.wait(COMPLETE_POLL_MS)
+      complete = (await search(controller, SEARCH_QUERIES[0], signal)).complete
+    }
+    const completeDone = performance.now()
+    const cpuCompleteDone = cpuMs()
+    const repeated = await search(controller, SEARCH_QUERIES[1], signal)
     const done = performance.now()
     const cpuDone = cpuMs()
-    if (first.items.length === 0 || repeated.items.length === 0) {
-      throw new Error('Session search matched no synthetic Session')
-    }
+    if (repeated.items === 0) throw new Error('Session search over the complete index matched no synthetic Session')
     return {
       mode: 'search',
       bootMs: booted - started,
       firstMs: firstDone - booted,
-      repeatMs: done - firstDone,
-      cpu: { bootMs: cpuBooted - cpuStarted, firstMs: cpuFirstDone - cpuBooted, repeatMs: cpuDone - cpuFirstDone },
-      firstItems: first.items.length,
-      repeatItems: repeated.items.length,
+      completeMs: completeDone - firstDone,
+      repeatMs: done - completeDone,
+      cpu: {
+        bootMs: cpuBooted - cpuStarted,
+        firstMs: cpuFirstDone - cpuBooted,
+        completeMs: cpuCompleteDone - cpuFirstDone,
+        repeatMs: cpuDone - cpuCompleteDone,
+      },
+      firstItems: first.items,
+      repeatItems: repeated.items,
       memory: await memory(),
     }
   } finally {
@@ -364,6 +405,7 @@ assertBuiltBenchmarkRuntime(import.meta.url, Object.fromEntries([
   '@deepseek-ai/dsh-api-session-controller',
   '@deepseek-ai/dsh-session-persistence-jsonl',
   '@deepseek-ai/dsh-session-query-sqlite',
+  '@deepseek-ai/dsh-session-search-sqlite',
   '@deepseek-ai/dsh-session-projection-cache',
 ].map(name => [name, import.meta.resolve(name)])))
 

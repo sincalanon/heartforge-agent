@@ -1,15 +1,7 @@
 /**
- * `@earendil-works/pi-ai` stub, including its `/providers/all` and `/api/*.lazy`
- * subpaths. The package is Node-only (no `require`/`browser` conditions, Node
- * builtins plus five cloud SDKs in its transport layer) and `llm-pi-ai` imports it
- * statically at module scope, so the row cannot mount without it.
- *
- * Every symbol `llm-pi-ai` imports by name is present: a missing CommonJS symbol
- * would surface as `undefined` at call time instead of a link error. The row
- * reads the catalog while it activates, so the provider reader returns
- * providers without models and the two model readers return empty collections
- * instead of throwing: this deployment serves no pi-ai model. Everything on a
- * request path is loud.
+ * Exposes the pi-ai imports needed to mount the adapter without Node transports. Catalog reads yield no
+ * models. Request operations must fail explicitly.
+ * @see [Use this package](../../../README.md#use-this-package)
  */
 import { notImplementedFail } from '../notImplementedFail.ts'
 
@@ -90,6 +82,9 @@ export const openAICompletionsApi = notImplementedFail(MODULE, 'openAICompletion
 /** OpenAI responses API binding (unavailable). */
 export const openAIResponsesApi = notImplementedFail(MODULE, 'openAIResponsesApi')
 
+/** Request image token estimator (unavailable). */
+export const estimateTextAndImageContentTokens = notImplementedFail(MODULE, 'estimateTextAndImageContentTokens')
+
 /** CommonJS interop marker: the worker loader hands `default` to default imports. */
 export const __esModule = true
 
@@ -97,4 +92,5 @@ export const __esModule = true
 export default {
   createProvider, createModels, getSupportedThinkingLevels, isContextOverflow, builtinModels, builtinProviders,
   getBuiltinModels, getAllBuiltinModels, anthropicMessagesApi, googleGenerativeAIApi, openAICompletionsApi, openAIResponsesApi,
+  estimateTextAndImageContentTokens,
 }

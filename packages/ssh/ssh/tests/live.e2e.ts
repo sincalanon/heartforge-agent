@@ -10,6 +10,7 @@ import { z } from 'zod'
 import { NodePtcRuntime, type Config as NodePtcRuntimeConfig } from '@deepseek-ai/dsh-ptc-runtime-node'
 import Lsp from '@deepseek-ai/dsh-lsp'
 import * as LspStdio from '@deepseek-ai/dsh-lsp-stdio'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import { SshFileSystem } from '@deepseek-ai/dsh-fs-ssh'
@@ -27,21 +28,21 @@ const enabled = configPath !== undefined && process.platform !== 'win32'
 
 /** Node runtime program formats the remote PTC case runs under; `complete` renders a statement producing the program value. */
 const PTC_MODES = [
-  { mode: 'per-call', config: { executionMode: 'per-call' }, complete: (expression: string) => `return ${expression}` },
-  { mode: 'scoped REPL', config: { executionMode: 'persistent-in-memory', replScoped: true }, complete: (expression: string) => expression },
+  { mode: 'scoped REPL', config: {}, complete: (expression: string) => expression },
 ] as const satisfies readonly { mode: string; config: NodePtcRuntimeConfig; complete: (expression: string) => string }[]
 
 async function setup() {
   const config = JSON.parse(readFileSync(configPath as string, 'utf8')) as Config
   if (config.launch.kind !== 'node-script') throw new Error('live.e2e requires a Node script deployment; executable acceptance is owned by ssh-helper-runtime')
   const ctx = new Context()
+  const data = ctx.plugin(PersistedSessionDataService)
   const projection = ctx.plugin(SessionProjectionRegistry)
   const policy = ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: config.workspace })
   const connection = ctx.plugin(SshConnection, config)
   const fs = ctx.plugin(SshFileSystem)
   const subprocess = ctx.plugin(SshSubprocessRuntime)
   const sandbox = ctx.plugin(SshSandboxProvider)
-  const fibers = [projection, policy, connection, fs, subprocess, sandbox]
+  const fibers = [data, projection, policy, connection, fs, subprocess, sandbox]
   const dispose = async (): Promise<void> => { for (const fiber of fibers.reverse()) await fiber.dispose() }
   try {
     await Promise.all(fibers)

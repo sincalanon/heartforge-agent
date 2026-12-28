@@ -9,29 +9,29 @@
   en: da5060e577578ea7
   zh: 2e77d570e32d8938
 /heartforge-agent-architecture/profiles-and-bundles:
-  en: 21423f481b18b0be
-  zh: 5343bd7ea0fae5bc
+  en: 5015ed02ac269e3c
+  zh: 6329c2d0d4f3aeaf
 /heartforge-agent-architecture/application-launch:
-  en: 334b4f390b6e376b
-  zh: ce094f24c6162be3
+  en: 7f3826bb35c6db1f
+  zh: d6f618bef9f21a44
 /heartforge-agent-architecture/desktop-application:
-  en: b9eeb18645121a8b
-  zh: 70d87a12c43e042a
+  en: 509f6420f69e3f35
+  zh: 25299e2af015c3ce
 /heartforge-agent-architecture/core-packages:
-  en: 085658309003d2c0
-  zh: 75aca89669eb91ed
+  en: 5432b6c392f87fb4
+  zh: c15675b7ed2d858c
 /heartforge-agent-architecture/events:
-  en: 8b87255d577187a5
-  zh: 026be77a9f3db68e
+  en: 71fd60b8d00a53e1
+  zh: ff581359bb555377
 /heartforge-agent-architecture/turn-flow:
-  en: 6b652fe326aa22c9
-  zh: 63086cb99adb0fcc
+  en: 5a9881e4ebdb6d75
+  zh: d2759947e3edabe5
 /heartforge-agent-architecture/session-log:
-  en: b3b63d8fe7cab9fe
-  zh: 3703fcf30b1639d0
+  en: 0b5bbfbc63b42ae7
+  zh: 90b66dbe831bb905
 /heartforge-agent-architecture/capability-seams:
   en: 1d425c445bfcc931
   zh: 834d486f88e68edf
 /heartforge-agent-architecture/where-new-behavior-goes:
-  en: 9242b0a1f24e7894
-  zh: 88cfd6e67f6637c5
+  en: 53630402495d7d49
+  zh: 52c13f09a8118cbe

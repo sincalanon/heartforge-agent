@@ -9,15 +9,21 @@ import {
   createGitHubApi,
   effectiveReviewDecisions,
   evaluateApproval as evaluateWithHistory,
+  listTeamApprovers,
   listPullRequestReviews,
   parseApprovalPolicy,
+  parseApprovalTeam,
+  pullRequestFromEvent,
   reconcileDelegations,
+  resolveApprovalPull,
 } from './check-approval.mjs'
 import {
   HEAD_SHA,
   comment,
   delegationApi,
   evaluateDelegation,
+  operatorEvent,
+  operatorResponse,
   pullRequestEvent,
 } from './review-fixtures.mjs'
 
@@ -32,6 +38,7 @@ test('loads the repository approval score policy', () => {
   const policy = parseApprovalPolicy(policySource)
   assert.equal(policy.requiredPoints, 2)
   assert.equal(policy.defaultPoints, 1)
+  assert.equal(policy.techApprovalTeam, 'tech-approvers')
   assert.deepEqual([...policy.reviewerPoints], [
     ['07akioni', 2],
     ['creatixchu', 2],
@@ -42,20 +49,117 @@ test('loads the repository approval score policy', () => {
     ['turtle1999', 2],
     ['turtle2099', 2],
   ])
+  assert.deepEqual(policy.productApprovalPaths, [
+    'apps/desktop/src/**/*',
+    'packages/*/*/locale/**/*',
+    'packages/*/*/src/**/*.js',
+    'packages/*/*/src/**/*.mjs',
+    'packages/*/*/src/**/*.cjs',
+    'packages/*/*/src/**/*.ts',
+    'packages/*/*/src/**/*.tsx',
+    'packages/*/*/src/**/*.yaml',
+    'packages/*/*/src/**/*.yml',
+    'packages/*/*/src/**/*.svg',
+    'packages/*/*/src/**/*.md',
+    'packages/*/*/src/**/*.css',
+    '!packages/core/**/*',
+    '!packages/test-support/**/*',
+    '!packages/typert/**/*',
+    '!packages/experimental/exec-host/**/*',
+    '!packages/experimental/exec-host-local/**/*',
+    '!packages/experimental/exec-host-ssh*/**/*',
+    '!packages/experimental/im/**/*',
+    '!packages/experimental/im-*/**/*',
+    '!**/slot-catalog.ts',
+    '!**/api-catalog.ts',
+  ])
 })
 
 test('rejects invalid approval score policies', () => {
+  const policy = JSON.parse(policySource)
+  const withFields = fields => JSON.stringify({ ...policy, ...fields })
   for (const [source, message] of [
     ['[]', /must be an object/u],
-    ['{"requiredPoints":0,"defaultPoints":1,"reviewerPoints":{}}', /requiredPoints/u],
-    ['{"requiredPoints":2,"defaultPoints":0,"reviewerPoints":{}}', /defaultPoints/u],
-    ['{"requiredPoints":2,"defaultPoints":1,"reviewerPoints":[]}', /reviewerPoints must be an object/u],
-    ['{"requiredPoints":2,"defaultPoints":1,"reviewerPoints":{},"typo":2}', /contain only/u],
-    ['{"requiredPoints":2,"defaultPoints":1,"reviewerPoints":{"bad login":2}}', /invalid login/u],
-    ['{"requiredPoints":2,"defaultPoints":1,"reviewerPoints":{"User":2,"user":2}}', /duplicate/u],
-    ['{"requiredPoints":2,"defaultPoints":1,"reviewerPoints":{"user":-1}}', /positive integer/u],
+    [withFields({ requiredPoints: 0 }), /requiredPoints/u],
+    [withFields({ defaultPoints: 0 }), /defaultPoints/u],
+    [withFields({ reviewerPoints: [] }), /reviewerPoints must be an object/u],
+    [withFields({ productApprovalPaths: undefined }), /contain only/u],
+    [withFields({ techApprovalPaths: undefined }), /contain only/u],
+    [withFields({ techApprovalTeam: '' }), /techApprovalTeam/u],
+    [withFields({ techApprovalTeam: 'invalid/team' }), /valid GitHub team slug/u],
+    [withFields({ typo: 2 }), /contain only/u],
+    [withFields({ reviewerPoints: { 'bad login': 2 } }), /invalid login/u],
+    [withFields({ reviewerPoints: { User: 2, user: 2 } }), /duplicate/u],
+    [withFields({ reviewerPoints: { user: -1 } }), /positive integer/u],
+    [withFields({ productApprovalPaths: [] }), /non-empty array/u],
+    [withFields({ techApprovalPaths: [] }), /techApprovalPaths must be a non-empty array/u],
+    [withFields({ productApprovalPaths: ['!packages/core/**/*'] }), /at least one positive/u],
+    [withFields({ productApprovalPaths: ['packages/*.{ts,tsx}'] }), /unsupported glob syntax/u],
   ]) {
     assert.throws(() => parseApprovalPolicy(source), message)
+  }
+})
+
+test('parses DSH_PRODUCT_APPROVAL_TEAM slugs and rejects malformed entries', () => {
+  assert.equal(parseApprovalTeam(undefined), null)
+  assert.equal(parseApprovalTeam(''), null)
+  assert.equal(parseApprovalTeam('  \n\t '), null)
+  assert.equal(parseApprovalTeam('product-approvers'), 'product-approvers')
+  assert.equal(parseApprovalTeam('  team_1  '), 'team_1')
+  assert.equal(parseApprovalTeam('a'), 'a')
+  for (const [source, message] of [
+    [123, /must be a string/u],
+    ['heartforge-agent/product-approvers', /valid GitHub team slug/u],
+    ['@product-approvers', /valid GitHub team slug/u],
+    ['-leading', /valid GitHub team slug/u],
+    ['trailing-', /valid GitHub team slug/u],
+    ['two words', /valid GitHub team slug/u],
+    ['..', /valid GitHub team slug/u],
+  ]) {
+    assert.throws(() => parseApprovalTeam(source), message)
+  }
+})
+
+test('fetches paginated Product Approver team members dynamically and rejects invalid or empty teams', async () => {
+  const pages = []
+  const approvers = await listTeamApprovers(async path => {
+    pages.push(path)
+    if (path.endsWith('page=1')) {
+      return [
+        ...Array.from({ length: 99 }, (_, index) => ({ id: index + 1, login: `member-${index + 1}` })),
+        { id: 999, login: 'deepseek-ai-harness' },
+      ]
+    }
+    return [
+      { id: 1, login: 'member-1' },
+      { id: 500, login: 'Product-Reviewer' },
+      { id: 501, login: 'dsh-weighted-approval[bot]' },
+    ]
+  }, 'heartforge-agent/heartforge-agent', 'product-approvers')
+  assert.deepEqual(pages, [
+    '/orgs/heartforge-agent/teams/product-approvers/members?per_page=100&page=1',
+    '/orgs/heartforge-agent/teams/product-approvers/members?per_page=100&page=2',
+  ])
+  assert.equal(approvers.size, 100)
+  assert.equal(approvers.get('product-reviewer'), 'Product-Reviewer')
+  assert.equal(approvers.has('deepseek-ai-harness'), false)
+  assert.equal(approvers.has('dsh-weighted-approval[bot]'), false)
+
+  await assert.rejects(
+    listTeamApprovers(undefined, 'heartforge-agent/heartforge-agent', 'product-approvers'),
+    /TEAM_READ_TOKEN is not set/u,
+  )
+  for (const [members, message] of [
+    [[], /has no eligible members/u],
+    [[{ id: 359_032_549, login: 'deepseek-ai-harness' }], /has no eligible members/u],
+    [[null], /member is not an object/u],
+    [[{ id: 1, login: 'bad login' }], /invalid login/u],
+    [[{ login: 'product-reviewer' }], /valid account ID/u],
+  ]) {
+    await assert.rejects(
+      listTeamApprovers(async () => members, 'heartforge-agent/heartforge-agent', 'product-approvers'),
+      message,
+    )
   }
 })
 
@@ -353,7 +457,7 @@ for (const reviewers of [['first', 'second'], ['turtle1999', 'first']]) {
 test('scores ownership using the configured default and required points', async () => {
   const result = await evaluateApproval({
     event: pullRequestEvent(),
-    policySource: JSON.stringify({ requiredPoints: 5, defaultPoints: 2, reviewerPoints: {} }),
+    policySource: JSON.stringify({ requiredPoints: 5, defaultPoints: 2, reviewerPoints: {}, productApprovalPaths: ['apps/desktop/src/**/*'], techApprovalPaths: ['**/*'], techApprovalTeam: 'tech-approvers' }),
     getOwnership: async () => ({ totalLines: 100, reviewerLines: { writer: 9 } }),
     api: async path => path.includes('/reviews?') ? [review('writer', 'APPROVED')] : { permission: 'write' },
   })
@@ -379,16 +483,212 @@ for (const [mergedCount, credit] of [[0, 0], [1, 0.011], [50, 0.55], [99, 1.089]
   })
 }
 
-test('turtle2099 contributes fixed author points without a history lookup', async () => {
-  const result = await evaluateApproval({
-    event: pullRequestEvent({ author: 'Turtle2099' }), policySource,
-    getMergedCount: async () => { throw new Error('fixed author credit must skip history') },
-    getOwnership: async () => ({ totalLines: 10, reviewerLines: { writer: 2 } }),
-    api: async path => path.includes('/reviews?') ? [review('writer', 'APPROVED')] : { permission: 'write' },
+function operatorApi(event, { editorId, events, ...records }) {
+  const api = delegationApi(records)
+  return async (path, options) => {
+    if (path === '/graphql' && !options.body.variables.ids) {
+      assert.equal(options.body.variables.login, 'turtle1999')
+      assert.equal(options.body.variables.number, event.pull_request.number)
+      const response = operatorResponse(event.pull_request.body, editorId)
+      response.data.repository.pullRequest.userContentEdits = {
+        nodes: [{ editor: { id: 'shared-id' }, diff: 'Operator: @turtle1999' }],
+      }
+      return response
+    }
+    if (path.includes('/events?')) return events
+    return api(path, options)
+  }
+}
+
+test('turtle2099 PRs earn the Operator’s author credit and ignore both accounts’ reviews', async () => {
+  for (const [body, editorId] of [
+    ['Summary\r\noPERATOR: @TURTLE1999\r\n', 'shared-id'],
+    ['Operator： @Turtle1999', 'operator-id'],
+  ]) {
+    const event = operatorEvent({ body })
+    const result = await evaluateDelegation({
+      event,
+      readApi: operatorApi(event, { editorId, reviews: [
+        review('turtle1999', 'APPROVED'), review('TURTLE2099', 'APPROVED'), review('writer', 'APPROVED'),
+      ] }),
+      getMergedCount: async pull => {
+        assert.equal(pull.authorId, 'operator-id')
+        return 90
+      },
+    })
+    assert.equal(result.pull.author, 'Turtle1999')
+    assert.equal(result.pull.shared, true)
+    assert.deepEqual(result.authorCredit, { mergedCount: 90, points: 0.99 })
+    assert.deepEqual(result.approvals.map(entry => entry.login), ['writer'])
+    assert.equal(result.state, 'pending')
+  }
+})
+
+test('a ready shared PR needs the Operator’s own approval, which adds no points', async () => {
+  const event = operatorEvent()
+  const operator = state => review('turtle1999', state)
+  for (const [operatorReviews, operatorApproved, permissions] of [
+    [[], false],
+    [[operator('COMMENTED')], false],
+    [[operator('APPROVED'), operator('CHANGES_REQUESTED')], false],
+    [[operator('APPROVED'), operator('DISMISSED')], false],
+    [[review('TURTLE2099', 'APPROVED')], false],
+    [[review('Turtle1999', 'APPROVED')], true],
+    [[operator('APPROVED'), operator('COMMENTED')], true],
+    [[operator('APPROVED')], true, { turtle1999: 'read' }],
+  ]) {
+    const result = await evaluateDelegation({
+      event,
+      readApi: operatorApi(event, { permissions, reviews: [review('CreatixChu', 'APPROVED'), ...operatorReviews] }),
+      getMergedCount: async () => assert.fail('reviewer points already suffice'),
+    })
+    assert.equal(result.operatorApproved, operatorApproved)
+    assert.equal(result.state, operatorApproved ? 'success' : 'pending')
+    assert.equal(result.points, 2)
+    assert.deepEqual(result.approvals, [{ login: 'CreatixChu', points: 2 }])
+    assert.deepEqual(result.blockers, [])
+    assert.deepEqual(result.ignoredReviewers, [])
+  }
+})
+
+test('an Operator line on an ordinary PR leaves the author and reviewer roles unchanged', async () => {
+  const event = pullRequestEvent()
+  event.pull_request.body = 'Operator: @Turtle1999'
+  const result = await evaluateDelegation({
+    event, readApi: delegationApi({ reviews: [review('author', 'CHANGES_REQUESTED'), review('turtle1999', 'APPROVED')] }),
   })
-  assert.deepEqual(result.authorCredit, { mergedCount: null, points: 0.2 })
-  assert.equal(result.approvals[0].points, 1.8)
+  assert.equal(result.pull.author, 'author')
+  assert.equal(result.pull.shared, false)
+  assert.equal(result.operatorApproved, null)
+  assert.deepEqual(result.approvals, [{ login: 'turtle1999', points: 2 }])
   assert.equal(result.state, 'success')
+})
+
+test('only the plain header after leading template comments declares the Operator', async () => {
+  const template = readFileSync(new URL('../pull_request_template.md', import.meta.url), 'utf8')
+  const body = template.replace('## Motivation', '<!--\nTemplate instructions\n-->\nOperator: @turtle1999\n\n## Motivation')
+  for (const example of ['```md\nOperator: @other\n```', '~~~\nOperator: @other\n~~~',
+    '<!--\nOperator: @other\n-->', '<details>\nOperator: @other\n</details>']) {
+    const event = operatorEvent({ body: body.replace('## Motivation', example) })
+    const pull = await resolveApprovalPull(event, operatorApi(event, {}))
+    assert.equal(pull.author, 'Turtle1999')
+    assert.deepEqual(pull.authors, new Set(['turtle2099', 'turtle1999']))
+  }
+})
+
+test('a ready shared PR requires one distinct Operator and the pinned shared account', async () => {
+  const readApi = async () => assert.fail('invalid declarations must fail before lookup')
+  const draft = await evaluateDelegation({ event: operatorEvent({ draft: true, body: null }), readApi })
+  assert.equal(draft.state, 'pending')
+  assert.equal(draft.pull.shared, true)
+  assert.equal(draft.operatorApproved, null)
+  for (const [reason, bodies] of [
+    [/Missing Operator/u, [null, '']],
+    [/Duplicate Operator/u, ['Operator: @one\nOperator： @two', 'Operator: @one\nOperator: @one']],
+    [/different account/u, ['Operator: @Turtle2099', 'Operator: @deepseek-ai-harness']],
+    [/Invalid Operator format/u, ['Operator: @one @two', 'Operator: @bad_name', '    Operator: @indented']],
+    [/Move the Operator line/u, [
+      '> Operator: @quoted', '```md\nOperator: @name\n```', '~~~\nexample\n~~~\nOperator: @late',
+      '<!--\nOperator: @hidden\n-->', '<!-- unclosed\nOperator: @hidden', '<pre>\nOperator: @name\n</pre>',
+      '<!-- template --> <details>\nOperator: @hidden', 'Summary\n<!-- block -->\nOperator: @late',
+    ]],
+  ]) {
+    for (const body of bodies) await assert.rejects(evaluateDelegation({ event: operatorEvent({ body }), readApi }), reason, body)
+  }
+  for (const change of [{ login: 'renamed' }, { id: 1 }]) {
+    const event = operatorEvent()
+    Object.assign(event.pull_request.user, change)
+    assert.equal(pullRequestFromEvent(event).shared, true)
+    await assert.rejects(evaluateDelegation({ event, readApi }), /shared PR account/u)
+  }
+})
+
+test('the Operator query requests identity, current editor and the ten most recent revisions together', async () => {
+  const event = operatorEvent()
+  let query
+  await resolveApprovalPull(event, async (path, options) => {
+    assert.equal(path, '/graphql')
+    query = options.body.query.replace(/\s+/gu, ' ')
+    return operatorResponse(event.pull_request.body)
+  })
+  assert.ok(query.includes('user(login: $login) { id login }'))
+  assert.ok(query.includes('pullRequest(number: $number) { body lastEditedAt editor { ... on Node { id } }'))
+  assert.ok(query.includes('userContentEdits(first: 10) { nodes { diff editor { ... on Node { id } } } }'))
+})
+
+test('Operator verification distinguishes lookup errors, changed text and missing edit metadata', async () => {
+  const event = operatorEvent()
+  const body = event.pull_request.body
+  const { repository } = operatorResponse(body).data
+  const verify = response => resolveApprovalPull(event, async () => response)
+  const queryFailure = error => {
+    assert.match(error.message, /could not complete the Operator query/u)
+    assert.doesNotMatch(error.message, /private details/u)
+    return true
+  }
+  await assert.rejects(verify({ errors: [{ message: 'private details' }], ...operatorResponse(body) }), queryFailure)
+  await assert.rejects(resolveApprovalPull(event, async () => { throw new Error('private details') }), queryFailure)
+  for (const user of [null, { id: 'operator-id' }, { login: 'Turtle1999' },
+    { login: 'someone', id: 'operator-id' }, { login: 'Turtle1999', id: 'shared-id' }]) {
+    await assert.rejects(verify({ data: { repository, user } }), /could not verify the Operator account/u)
+  }
+  await assert.rejects(verify(operatorResponse('Operator: @someone')), /description changed/u)
+  for (const field of ['body', 'lastEditedAt', 'editor']) {
+    const response = operatorResponse(body)
+    delete response.data.repository.pullRequest[field]
+    await assert.rejects(verify(response), /description and edit metadata/u)
+  }
+  const anonymous = operatorResponse(body, 'third-party')
+  anonymous.data.repository.pullRequest.editor = null
+  await assert.rejects(verify(anonymous), /did not identify the latest PR edit/u)
+  await assert.rejects(verify(operatorResponse(body, 'third-party')), /did not return the PR edit history/u)
+})
+
+test('third-party description edits must preserve the latest identifiable bot declaration', async () => {
+  const event = operatorEvent()
+  const body = event.pull_request.body
+  const editor = { id: 'shared-id' }
+  const confirmed = { editor, diff: body }
+  for (const [nodes, reason] of [
+    [[{ editor: { id: 'operator-id' }, diff: body }], /No turtle2099 revision/u],
+    [[{ editor: null }, confirmed], /did not return the PR edit history/u],
+    [[{ editor, diff: null }, confirmed], /did not return the PR edit history/u],
+    [[{ editor, diff: 'No declaration' }, confirmed], /revision has no valid Operator/u],
+    [[{ editor, diff: 'Operator: @other' }, confirmed], /Operator differs/u],
+  ]) {
+    const response = operatorResponse(body, 'operator-id')
+    response.data.repository.pullRequest.userContentEdits = { nodes }
+    await assert.rejects(resolveApprovalPull(event, async () => response), reason)
+  }
+})
+
+test('neither the Operator nor the shared account can delegate or receive points', async () => {
+  const event = operatorEvent()
+  for (const login of ['turtle1999', 'TURTLE2099']) {
+    const readApi = operatorApi(event, {
+      comments: [comment(login, '/delegate @waiting'), comment('writer', `/delegate @${login}`)],
+      reviews: [review('writer', 'APPROVED'), review(login, 'CHANGES_REQUESTED')],
+    })
+    const result = await evaluateDelegation({ event, readApi })
+    assert.deepEqual(result.delegations, [])
+    assert.deepEqual(result.blockers, [])
+    assert.equal(result.points, 1)
+    await reconcileDelegations({ event, readApi, writeApi: assert.fail, write: assert.fail })
+  }
+})
+
+test('a changed Operator stops delegated review dismissals and requests', async () => {
+  const event = operatorEvent()
+  const api = operatorApi(event, {
+    comments: [comment('writer', '/delegate @other')],
+    reviews: [review('writer', 'APPROVED')],
+  })
+  const readApi = async (path, options) => {
+    if (path.endsWith('/pulls/42')) return operatorEvent({ body: 'Operator: @other' }).pull_request
+    return api(path, options)
+  }
+  await assert.rejects(reconcileDelegations({ event, readApi, writeApi: assert.fail, write: assert.fail }),
+    /shared PR changed during delegation/u)
 })
 
 test('combines author credit and reviewer ownership at the passing threshold', async () => {
@@ -606,7 +906,7 @@ test('delegated points retain the sender production ownership and transfer only 
     getOwnership: async () => ({ totalLines: 8, reviewerLines: { owner: 1, writer: 7 } }),
   })
   assert.equal(result.points, 1.5)
-  assert.deepEqual(result.approvals, [{ login: 'owner', points: 1.5, delegatedTo: 'writer', ownership: { ownedLines: 1, totalLines: 8 } }])
+  assert.deepEqual(result.approvals, [{ login: 'owner', points: 1.5, delegatedTo: 'writer', pointsOnly: true, ownership: { ownedLines: 1, totalLines: 8 } }])
   const chain = await evaluateDelegation({ api: delegationApi({
     comments: [comment('owner', '/delegate @writer'), comment('writer', '/delegate @waiting')],
     reviews: [review('waiting', 'APPROVED')],
@@ -973,4 +1273,474 @@ test('pull-request events use live state and skip closed, merged, and superseded
     workflow_run: { path: '.github/workflows/weighted-approval-review-event.yml', event: 'pull_request_review',
       conclusion: 'success', head_sha: HEAD_SHA, display_title: 'weighted-approval-review-event:42', pull_requests: [] },
   }, api: async () => ({ ...event.pull_request, state: 'closed', merged: true }) }), null)
+})
+
+const teamApiOf = (...logins) => async path => {
+  assert.equal(path, '/orgs/heartforge-agent/teams/product-approvers/members?per_page=100&page=1')
+  return logins.map((login, index) => ({ id: 2000 + index, login }))
+}
+
+const bothKeywords = '[no-product-changes][no-tech-changes] Fix a typo'
+const twoPoints = review('turtle1999', 'APPROVED')
+const noDiff = async () => assert.fail('all team requirements were waived or satisfied')
+
+test('neither the Operator nor the shared account can satisfy or reinstate team requirements', async () => {
+  const authors = ['turtle1999', 'TURTLE2099']
+  const options = {
+    productApprovalTeamSource: 'product-approvers',
+    teamApi: async () => authors.map((login, index) => ({ login, id: 201 + index })),
+  }
+  const reviews = [review('imccyu', 'APPROVED'), ...authors.map(login => review(login, 'APPROVED'))]
+  const event = operatorEvent({ base: 'master' })
+  const required = await evaluateDelegation({
+    ...options, event, readApi: operatorApi(event, {
+      reviews, comments: authors.map((login, index) => comment(login, '/delegate @imccyu', undefined, index + 1)),
+    }),
+    getApprovalScope: async () => ({ productFiles: ['app.ts'], techFiles: ['app.ts'] }),
+  })
+  assert.equal(required.state, 'pending')
+  assert.equal(required.productApproval.satisfied, false)
+  assert.equal(required.techApproval.satisfied, false)
+
+  const waived = operatorEvent({ base: 'master', title: bothKeywords })
+  const events = authors.flatMap(login => ['tech-approvers', 'product-approvers'].map(slug => ({
+    event: 'review_requested', actor: { login }, requested_team: { slug },
+  })))
+  const result = await evaluateDelegation({
+    ...options, event: waived, readApi: operatorApi(waived, { reviews, events }), getApprovalScope: noDiff,
+  })
+  assert.equal(result.state, 'success')
+  assert.equal(result.productApproval.waivedBy, '[no-product-changes]')
+  assert.equal(result.techApproval.waivedBy, '[no-tech-changes]')
+})
+
+function evaluateTeams({
+  title, base = 'master', reviews = [twoPoints], comments, permissions, events = [],
+  getApprovalScope = async () => ({ productFiles: ['packages/client/modules/src/index.ts'], techFiles: ['docs/guide.md'] }),
+} = {}) {
+  const api = delegationApi({ reviews, comments, permissions })
+  return evaluateDelegation({
+    event: pullRequestEvent({ title, base }),
+    productApprovalTeamSource: 'product-approvers',
+    teamApi: async path => {
+      if (path.includes('/tech-approvers/')) return [{ id: 201, login: 'tech-lead' }]
+      return teamApiOf('product-lead')(path)
+    },
+    readApi: async (path, options) => {
+      if (path.endsWith('/issues/42/events?per_page=100&page=1')) return events
+      return api(path, options)
+    },
+    getApprovalScope,
+  })
+}
+
+test('only bracketed title keywords waive their own team and leave the other path rules intact', async () => {
+  for (const [title, product, tech] of [
+    ['Update the guide', true, true],
+    ['no-tech-changes no-product-changes', true, true],
+    ['[no-tech-changes-extra] [ no-product-changes ]', true, true],
+    ['[no-tech-change-extra] [no-product-change ]', true, true],
+    ['[no-product-change] Refactor the parser', false, true],
+    ['Fix a typo [NO-TECH-CHANGE]', true, false],
+    ['[no-tech-change][no-product-changes] Update the guide', false, false],
+    ['[no-product-changes] Refactor the parser', false, true],
+    ['docs: edit [NO-TECH-CHANGES] guide', true, false],
+    ['Fix a typo [no-tech-changes][no-tech-changes]', true, false],
+    [bothKeywords, false, false],
+  ]) {
+    let calls = 0
+    const result = await evaluateTeams({ title, getApprovalScope: async (_pull, _api, options) => {
+      calls++
+      assert.equal(Boolean(options.productPatterns), product)
+      assert.equal(Boolean(options.techPatterns), tech)
+      return { productFiles: ['packages/client/modules/src/index.ts'], techFiles: ['docs/guide.md'] }
+    } })
+    assert.equal(calls, product || tech ? 1 : 0)
+    assert.equal(result.productApproval.required, product)
+    assert.equal(result.techApproval.required, tech)
+    assert.equal(result.state, product || tech ? 'pending' : 'success')
+    const exempt = await evaluateTeams({ title, getApprovalScope: async () => ({ productFiles: [], techFiles: [] }) })
+    assert.equal(exempt.state, 'success')
+  }
+})
+
+test('two points and no blocking change requests remain mandatory with both title keywords', async () => {
+  for (const [reviews, points, blockers] of [
+    [[], 0, []],
+    [[review('product-lead', 'APPROVED')], 1, []],
+    [[twoPoints, review('tech-lead', 'CHANGES_REQUESTED')], 2, ['tech-lead']],
+  ]) {
+    const result = await evaluateTeams({ title: bothKeywords, reviews, getApprovalScope: noDiff })
+    assert.equal(result.state, 'pending')
+    assert.equal(result.points, points)
+    assert.deepEqual(result.blockers, blockers)
+  }
+})
+
+test('Tech approval applies to the default and protected release branches and requires an eligible review', async () => {
+  const title = '[no-product-changes] Refactor the parser'
+  const approved = review('tech-lead', 'APPROVED')
+  for (const base of ['master', 'release/dsh-1.0.0']) {
+    const result = await evaluateTeams({ title, base, reviews: [twoPoints, approved], getApprovalScope: noDiff })
+    assert.equal(result.state, 'success')
+    assert.deepEqual(result.techApproval.approvers, [{ login: 'tech-lead' }])
+  }
+  for (const base of ['worktree/topic', 'release/dev-to-master', 'release/session-log-1', 'release/dev/nested']) {
+    const result = await evaluateTeams({ title, base, getApprovalScope: noDiff })
+    assert.equal(result.techApproval, null)
+    assert.equal(result.state, 'success')
+  }
+  for (const overrides of [
+    { permissions: { 'tech-lead': 'read' } },
+    { comments: [comment('tech-lead', '/delegate @waiting')] },
+    { reviews: [twoPoints, approved, review('tech-lead', 'DISMISSED')] },
+  ]) {
+    const result = await evaluateTeams({ title, reviews: [twoPoints, approved], ...overrides })
+    assert.equal(result.state, 'pending')
+    assert.equal(result.techApproval.satisfied, false)
+  }
+  await assert.rejects(evaluateTeams({ title, getApprovalScope: async () => ({ productFiles: [] }) }), /tech approval scope/u)
+})
+
+test('rejects unreadable titles and inconsistent rename history before waiving a team', async () => {
+  await assert.rejects(evaluateTeams({ title: null }), /no valid title/u)
+  await assert.rejects(evaluateTeams({
+    title: bothKeywords,
+    events: [{ event: 'renamed', rename: { from: bothKeywords, to: '[no-tech-changes] Fix a typo' } }],
+  }), /title history disagrees/u)
+})
+
+test('adding a second keyword preserves the first team’s outstanding review request', async () => {
+  const result = await evaluateTeams({
+    title: bothKeywords,
+    events: [
+      { event: 'review_requested', actor: { login: 'tech-lead' }, requested_team: { slug: 'product-approvers' } },
+      { event: 'renamed', rename: { from: '[no-product-change] Fix a typo', to: bothKeywords } },
+    ],
+    getApprovalScope: noDiff,
+  })
+  assert.equal(result.state, 'pending')
+  assert.equal(result.productApproval.requestedBy, 'tech-lead')
+  assert.equal(result.techApproval.waivedBy, '[no-tech-changes]')
+})
+
+test('a cross-team request after a keyword accepts the requested team’s direct or delegated approval', async () => {
+  for (const [keyword, alternate, requester, reviewer, target] of [
+    ['[no-product-changes]', '[NO-PRODUCT-CHANGE]', 'tech-lead', 'product-lead', { requested_team: { slug: 'product-approvers' } }],
+    ['[no-tech-change]', '[NO-TECH-CHANGES]', 'product-lead', 'tech-lead', { requested_reviewer: { login: 'tech-lead' } }],
+  ]) {
+    const request = { event: 'review_requested', actor: { login: requester }, ...target }
+    const options = {
+      title: keyword, events: [request], getApprovalScope: noDiff,
+      reviews: [twoPoints, review(requester, 'APPROVED')],
+    }
+    const pending = await evaluateTeams(options)
+    assert.equal(pending.state, 'pending')
+    assert.equal(pending.productApproval.requestedBy ?? pending.techApproval.requestedBy, requester)
+    const renamed = await evaluateTeams({
+      ...options, events: [request, { event: 'renamed', rename: { from: `Old ${alternate}`, to: keyword } }],
+    })
+    assert.equal(renamed.state, 'pending')
+    const approved = await evaluateTeams({ ...options, reviews: [...options.reviews, review(reviewer, 'APPROVED')] })
+    assert.equal(approved.state, 'success')
+    const delegated = await evaluateTeams({ ...options, comments: [comment(reviewer, '/delegate @turtle1999')] })
+    assert.equal(delegated.state, 'success')
+    assert.equal(delegated.productApproval.requestedBy ?? delegated.techApproval.requestedBy, requester)
+    for (const events of [
+      [{ ...request, actor: { login: 'author' } }],
+      [{ ...request, actor: { login: 'unrelated' } }],
+      [request, { event: 'renamed', rename: { from: 'Update docs', to: keyword } }],
+      [request, { event: 'renamed', rename: { from: keyword, to: 'Update docs' } },
+        { event: 'renamed', rename: { from: 'Update docs', to: keyword } }],
+    ]) {
+      assert.equal((await evaluateTeams({ ...options, events })).state, 'success')
+    }
+  }
+})
+
+test('a delegate can request the other team before approving, in either direction', async () => {
+  for (const [member, other, key, target] of [
+    ['tech-lead', 'product-lead', 'productApproval', { requested_team: { slug: 'product-approvers' } }],
+    ['product-lead', 'tech-lead', 'techApproval', { requested_reviewer: { login: 'tech-lead' } }],
+  ]) {
+    const request = {
+      event: 'review_requested', actor: { login: 'Writer' }, created_at: '2026-09-15T01:00:00Z', ...target,
+    }
+    const options = {
+      title: bothKeywords, events: [request], getApprovalScope: noDiff,
+      comments: [comment(member, '/delegate @writer')],
+    }
+    const pending = await evaluateTeams(options)
+    assert.equal(pending.state, 'pending')
+    assert.equal(pending[key].requestedBy, 'Writer')
+    assert.equal(pending[key].requestedFor, member)
+    const satisfied = await evaluateTeams({
+      ...options, comments: [...options.comments, comment(other, '/delegate @turtle1999', undefined, 2)],
+    })
+    assert.equal(satisfied.state, 'success')
+    assert.equal(satisfied[key].requestedBy, 'Writer')
+    assert.deepEqual(satisfied[key].approvers, [{ login: other, delegatedTo: 'turtle1999' }])
+  }
+})
+
+test('cross-team authority requires a current one-step delegation in effect by the request time', async () => {
+  const command = comment('tech-lead', '/delegate @writer')
+  const request = {
+    event: 'review_requested', actor: { login: 'writer' }, created_at: '2026-09-16T00:00:00Z',
+    requested_team: { slug: 'product-approvers' },
+  }
+  const options = { title: bothKeywords, events: [request], comments: [command], getApprovalScope: noDiff }
+  assert.equal((await evaluateTeams(options)).state, 'pending')
+  for (const overrides of [
+    { comments: [] },
+    { comments: [comment('unrelated', '/delegate @writer')] },
+    { permissions: { writer: 'read' } },
+    { permissions: { 'tech-lead': 'read' } },
+    { comments: [command, comment('tech-lead', '/delegate @other', undefined, 2)] },
+    { reviews: [twoPoints, review('tech-lead', 'COMMENTED', '2026-09-17T00:00:00Z')] },
+    { comments: [command, comment('writer', '/delegate @other', undefined, 2)] },
+    { comments: [comment('tech-lead', '/delegate @middle'), comment('middle', '/delegate @writer', undefined, 2)] },
+    { events: [{ ...request, created_at: '2026-09-14T00:00:00Z' }] },
+    { events: [request, { event: 'renamed', rename: { from: 'Original', to: bothKeywords } }] },
+    { comments: [{ ...command, editorMetadata: {
+      lastEditedAt: '2026-09-17T00:00:00Z', editor: { id: 'account:tech-lead' },
+    } }] },
+  ]) {
+    const result = await evaluateTeams({ ...options, ...overrides })
+    assert.equal(result.state, 'success')
+    assert.equal(result.productApproval.waivedBy, '[no-product-changes]')
+  }
+  await assert.rejects(evaluateTeams({ ...options, events: [{ ...request, created_at: null }] }), /review request/u)
+})
+
+test('a later delegation to the same reviewer preserves the earlier member’s request authority', async () => {
+  const event = pullRequestEvent({ title: bothKeywords, base: 'master' })
+  const comments = [
+    comment('first', '/delegate @writer'),
+    comment('second', '/delegate @writer', '2026-09-17T00:00:00Z', 2),
+  ]
+  const api = delegationApi({ comments, reviews: [twoPoints] })
+  const result = await evaluateDelegation({
+    event, productApprovalTeamSource: 'product-approvers', getApprovalScope: noDiff,
+    readApi: (path, options) => {
+      if (path.includes('/events?')) return [{
+        event: 'review_requested', actor: { login: 'writer' }, created_at: '2026-09-16T00:00:00Z',
+        requested_team: { slug: 'product-approvers' },
+      }]
+      return api(path, options)
+    },
+    teamApi: async path => {
+      if (path.includes('/tech-approvers/')) return [{ id: 201, login: 'first' }, { id: 202, login: 'second' }]
+      return teamApiOf('product-lead')(path)
+    },
+  })
+  assert.equal(result.productApproval.requestedFor, 'first')
+  assert.equal(result.state, 'pending')
+})
+
+test('skips Product Approval team lookup and diff inspection when DSH_PRODUCT_APPROVAL_TEAM is unset', async () => {
+  let diffCalls = 0
+  let teamCalls = 0
+  const result = await evaluateApproval({
+    event: pullRequestEvent(),
+    policySource,
+    teamApi: async () => {
+      teamCalls++
+      return []
+    },
+    getApprovalScope: async () => {
+      diffCalls++
+      return { productFiles: ['apps/desktop/src/main.ts'] }
+    },
+    api: async path => {
+      if (path.includes('/reviews?')) return [review('imccyu', 'APPROVED')]
+      if (path.includes('/collaborators/imccyu/permission')) return { permission: 'write' }
+      throw new Error(`unexpected API path ${path}`)
+    },
+  })
+  assert.equal(diffCalls, 0)
+  assert.equal(teamCalls, 0)
+  assert.equal(result.state, 'success')
+  assert.equal(result.productApproval, null)
+})
+
+test('blocks two-point non-Product-Approver approval when non-comment product files changed', async () => {
+  let seenPatterns
+  const result = await evaluateApproval({
+    event: pullRequestEvent({ author: 'product-author' }),
+    policySource,
+    productApprovalTeamSource: 'product-approvers',
+    teamApi: teamApiOf('product-author', 'product-reviewer'),
+    getApprovalScope: async (_pull, _api, options) => {
+      seenPatterns = options?.productPatterns
+      return { productFiles: ['packages/client/modules/src/index.ts', 'apps/desktop/src/main.ts'] }
+    },
+    api: async path => {
+      if (path.includes('/reviews?')) return [review('imccyu', 'APPROVED')]
+      if (path.includes('/collaborators/imccyu/permission')) return { permission: 'write' }
+      throw new Error(`unexpected API path ${path}`)
+    },
+  })
+  assert.equal(result.state, 'pending')
+  assert.equal(result.points, 2)
+  assert.ok(Array.isArray(seenPatterns) && seenPatterns.includes('apps/desktop/src/**/*'))
+  assert.deepEqual(result.productApproval, {
+    team: 'product-approvers',
+    required: true,
+    satisfied: false,
+    approvers: [],
+    files: ['apps/desktop/src/main.ts', 'packages/client/modules/src/index.ts'],
+  })
+})
+
+test('skips diff inspection when a dynamically fetched team member directly approved', async () => {
+  let diffCalls = 0
+  const result = await evaluateApproval({
+    event: pullRequestEvent({ author: 'author' }),
+    policySource,
+    productApprovalTeamSource: 'product-approvers',
+    teamApi: teamApiOf('product-reviewer'),
+    getApprovalScope: async () => {
+      diffCalls++
+      return { productFiles: ['apps/desktop/src/main.ts'] }
+    },
+    api: async path => {
+      if (path.includes('/reviews?')) return [review('imccyu', 'APPROVED'), review('product-reviewer', 'APPROVED')]
+      if (path.includes('/permission')) return { permission: 'write' }
+      throw new Error(`unexpected API path ${path}`)
+    },
+  })
+  assert.equal(diffCalls, 0)
+  assert.equal(result.state, 'success')
+  assert.deepEqual(result.productApproval, {
+    team: 'product-approvers',
+    required: null,
+    satisfied: true,
+    approvers: [{ login: 'product-reviewer' }],
+    files: [],
+  })
+})
+
+test('a delegate can approve for each team that delegated to them', async () => {
+  const tech = comment('Tech-Lead', '/delegate @writer')
+  const product = comment('product-lead', '/delegate @Writer', undefined, 2)
+  const reviews = [review('writer', 'APPROVED')]
+  const techOnly = await evaluateTeams({ reviews, comments: [tech] })
+  assert.equal(techOnly.points, 2)
+  assert.deepEqual(techOnly.techApproval.approvers, [{ login: 'Tech-Lead', delegatedTo: 'writer' }])
+  assert.equal(techOnly.productApproval.satisfied, false)
+  assert.equal(techOnly.state, 'pending')
+
+  const both = await evaluateTeams({ reviews, comments: [tech, product], getApprovalScope: noDiff })
+  assert.equal(both.state, 'success')
+  assert.equal(both.points, 3)
+  assert.deepEqual(both.techApproval.approvers, techOnly.techApproval.approvers)
+  assert.deepEqual(both.productApproval.approvers, [{ login: 'product-lead', delegatedTo: 'writer' }])
+})
+
+test('delegated team approval requires both writers and a standing decision from the named recipient', async () => {
+  const title = '[no-tech-changes] Update copy'
+  const delegate = comment('product-lead', '/delegate @writer')
+  const approved = review('writer', 'APPROVED')
+  for (const overrides of [
+    { permissions: { 'product-lead': 'read' } },
+    { permissions: { writer: 'read' } },
+    { reviews: [twoPoints, review('writer', 'COMMENTED')] },
+    { reviews: [twoPoints, approved, review('writer', 'DISMISSED')] },
+    { reviews: [twoPoints, approved, review('writer', 'CHANGES_REQUESTED')] },
+    { reviews: [twoPoints, approved, review('product-lead', 'COMMENTED', '2026-09-16T00:00:00Z')] },
+    { comments: [delegate, comment('product-lead', '/delegate @product-lead', undefined, 2)] },
+    { comments: [delegate, comment('writer', '/delegate @turtle1999', undefined, 2)] },
+    { comments: [delegate, comment('writer', '/delegate @product-lead', undefined, 2)] },
+    { comments: [comment('product-lead', '/delegate @author')], reviews: [twoPoints, review('author', 'APPROVED')] },
+  ]) {
+    const result = await evaluateTeams({ title, comments: [delegate], reviews: [twoPoints, approved], ...overrides })
+    assert.ok(result.points >= 2)
+    assert.equal(result.productApproval.satisfied, false)
+    assert.equal(result.state, 'pending')
+  }
+})
+
+test('an outgoing delegation replaces an earlier team approval until the recipient approves', async () => {
+  const options = {
+    title: '[no-tech-change] Update copy',
+    comments: [comment('product-lead', '/delegate @writer')],
+    reviews: [twoPoints, review('product-lead', 'APPROVED')],
+  }
+  assert.equal((await evaluateTeams(options)).state, 'pending')
+  const result = await evaluateTeams({
+    ...options, reviews: [...options.reviews, review('writer', 'APPROVED', '2026-09-16T00:00:00Z')],
+    getApprovalScope: noDiff,
+  })
+  assert.equal(result.state, 'success')
+  assert.deepEqual(result.productApproval.approvers, [{ login: 'product-lead', delegatedTo: 'writer' }])
+})
+
+test('read-only team members and PR authors cannot satisfy Product approval', async () => {
+  const readOnly = await evaluateApproval({
+    event: pullRequestEvent(),
+    policySource,
+    productApprovalTeamSource: 'product-approvers',
+    teamApi: teamApiOf('product-reviewer'),
+    getApprovalScope: async () => ({ productFiles: ['apps/desktop/src/main.ts'] }),
+    api: async path => {
+      if (path.includes('/reviews?')) return [review('imccyu', 'APPROVED'), review('product-reviewer', 'APPROVED')]
+      if (path.includes('/collaborators/imccyu/permission')) return { permission: 'write' }
+      if (path.includes('/collaborators/product-reviewer/permission')) return { permission: 'read' }
+      throw new Error(`unexpected API path ${path}`)
+    },
+  })
+  assert.equal(readOnly.state, 'pending')
+  assert.deepEqual(readOnly.ignoredReviewers, ['product-reviewer'])
+  assert.equal(readOnly.productApproval.satisfied, false)
+
+  // PR author who is in the team cannot self-satisfy even if they submit a review record
+  const selfAuthored = await evaluateApproval({
+    event: pullRequestEvent({ author: 'product-author' }),
+    policySource,
+    productApprovalTeamSource: 'product-approvers',
+    teamApi: teamApiOf('product-author', 'product-reviewer'),
+    getApprovalScope: async () => ({ productFiles: ['apps/desktop/src/main.ts'] }),
+    api: async path => {
+      if (path.includes('/reviews?')) return [review('imccyu', 'APPROVED'), review('product-author', 'APPROVED')]
+      if (path.includes('/permission')) return { permission: 'admin' }
+      throw new Error(`unexpected API path ${path}`)
+    },
+  })
+  assert.equal(selfAuthored.state, 'pending')
+  assert.equal(selfAuthored.productApproval.satisfied, false)
+})
+
+test('fails closed when getApprovalScope returns malformed data or teamApi is unavailable', async () => {
+  await assert.rejects(
+    evaluateApproval({
+      event: pullRequestEvent(),
+      policySource,
+      productApprovalTeamSource: 'product-approvers',
+      getApprovalScope: async () => ({ productFiles: [] }),
+      api: async path => {
+        if (path.includes('/reviews?')) return [review('imccyu', 'APPROVED')]
+        if (path.includes('/permission')) return { permission: 'write' }
+        throw new Error(`unexpected API path ${path}`)
+      },
+    }),
+    /TEAM_READ_TOKEN is not set/u,
+  )
+  for (const invalid of [null, {}, { productFiles: 'apps/desktop/src/main.ts' }, { productFiles: [''] }]) {
+    await assert.rejects(
+      evaluateApproval({
+        event: pullRequestEvent(),
+        policySource,
+        productApprovalTeamSource: 'product-approvers',
+        teamApi: teamApiOf('product-reviewer'),
+        getApprovalScope: async () => invalid,
+        api: async path => {
+          if (path.includes('/reviews?')) return [review('imccyu', 'APPROVED')]
+          if (path.includes('/permission')) return { permission: 'write' }
+          throw new Error(`unexpected API path ${path}`)
+        },
+      }),
+      /product approval scope must return a files array/u,
+    )
+  }
 })

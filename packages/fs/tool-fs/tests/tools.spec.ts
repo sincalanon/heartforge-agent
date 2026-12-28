@@ -15,7 +15,7 @@ import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { type ToolResult } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { type ToolExecutionToken, type ToolResult } from '@deepseek-ai/dsh-tools'
 import { FileSystem, FsError, type FsTargetKey, type FsVersion } from '@deepseek-ai/dsh-fs'
 import type {
   FsDirEntry,
@@ -193,7 +193,7 @@ describe('registration', () => {
 
   it('declares every file tool bound to the machine its call runs on', async () => {
     const { ctx } = await setup()
-    for (const name of ['read', 'write', 'edit', 'apply_patch']) expect(ctx.tools.get(name)?.environment).toBe('bound')
+    for (const name of ['read', 'write', 'edit', 'apply_patch']) expect(ctx.tools.get(name)?.host).toBe('bound')
   })
 
   it.each([
@@ -434,6 +434,64 @@ describe('read tool', () => {
     const result = await call(ctx, 'read', { file_path: 'notes' })
     if (result.isError) throw new Error('expected read success')
     expect(result.meta).toEqual({ path: '/abs/notes', offset: 1, lines: [{ number: 1, text: 'plain' }], totalLines: 1 })
+  })
+
+  it('uses compound readRegular when provided across file, absent, not-file, and stream cases', async () => {
+    const { ctx, fs } = await setup({ readStreamMinSize: 8 })
+    fs.files.set('key:small.txt', 'hi\n')
+    fs.files.set('key:large.txt', '0123456789\n')
+
+    const resolveSpy = vi.spyOn(fs, 'resolve')
+    const statSpy = vi.spyOn(fs, 'stat')
+    const streamSpy = vi.spyOn(fs, 'streamText')
+    const observed: Array<{ displayPath: string; kind: string }> = []
+    ctx.on('fs/observed', (target, observation) => {
+      observed.push({ displayPath: target.displayPath, kind: observation.kind })
+    })
+
+    const readRegular = vi.fn(async (filePath: string, opts?: { streamMinSize?: number }) => {
+      const target: FsTarget = { targetKey: brandString<FsTargetKey>(`key:${filePath}`), displayPath: `/abs/${filePath}` }
+      if (filePath === 'dir') {
+        return { status: 'not-file' as const, target, info: { version: brandString<FsVersion>('v1'), type: 'directory' as const, size: 0 } }
+      }
+      const content = fs.files.get(target.targetKey)
+      if (content === undefined) return { status: 'absent' as const, target }
+      const info: FsInfo = { version: brandString<FsVersion>('v1'), type: 'file', size: content.length }
+      if (opts?.streamMinSize !== undefined && content.length >= opts.streamMinSize) {
+        return { status: 'stream' as const, target, info }
+      }
+      return { status: 'file' as const, target, info, content }
+    })
+    Object.assign(fs, { readRegular })
+
+    const small = await call(ctx, 'read', { file_path: 'small.txt' })
+    expect(small.isError).toBe(false)
+    expect(text(small)).toContain('1: hi')
+    expect(streamSpy).not.toHaveBeenCalled()
+    expect(observed).toEqual([{ displayPath: '/abs/small.txt', kind: 'present' }])
+
+    observed.length = 0
+    const missing = await call(ctx, 'read', { file_path: 'missing.txt' })
+    expect(missing.isError).toBe(true)
+    expect(text(missing)).toContain('not found')
+    expect(observed).toEqual([{ displayPath: '/abs/missing.txt', kind: 'absent' }])
+
+    observed.length = 0
+    const notFile = await call(ctx, 'read', { file_path: 'dir' })
+    expect(notFile.isError).toBe(true)
+    expect(text(notFile)).toContain('not a regular file')
+    expect(observed).toEqual([])
+
+    observed.length = 0
+    const large = await call(ctx, 'read', { file_path: 'large.txt' })
+    expect(large.isError).toBe(false)
+    expect(text(large)).toContain('1: 0123456789')
+    expect(streamSpy).toHaveBeenCalledTimes(1)
+    expect(observed).toEqual([{ displayPath: '/abs/large.txt', kind: 'present' }])
+
+    expect(resolveSpy).not.toHaveBeenCalled()
+    expect(statSpy).not.toHaveBeenCalled()
+    expect(readRegular).toHaveBeenCalledTimes(4)
   })
 })
 
@@ -944,6 +1002,24 @@ describe('sandbox escalation API (write/edit)', () => {
     if (!schema) throw new Error(`${name} tool not registered`)
     return schema as unknown as { parameters: { properties: Record<string, { enum?: string[] }> } }
   }
+
+  it('widens resolved policy from an enclosing parent execution token', async () => {
+    const { ctx, fs } = await setupConfining()
+    const parentToken = Symbol('run_code') as ToolExecutionToken
+    const release = ctx.sandboxPolicy.registerExecutionMode(parentToken, 'danger-full-access')
+    try {
+      await executeToolFixture(ctx, {
+        callId: brandString<ToolCallId>('child-write'),
+        name: 'write',
+        arguments: { file_path: '/session-project/a.txt', content: 'ok' },
+        signal: testToolSignal,
+        parent: { token: parentToken, host: undefined },
+      })
+      expect(fs.stamped[0]?.mode).toBe('danger-full-access')
+    } finally {
+      release()
+    }
+  })
 
   it('fails load when a confining filesystem has no shared sandbox-policy resolver', async () => {
     const ctx = new Context()

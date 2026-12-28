@@ -29,7 +29,7 @@ import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'blocker': { kind: 'blocker' } & ContextFormed
     'child': { kind: 'child' } & ContextFormed
@@ -68,7 +68,7 @@ const echoTool = defineTool({
 })
 
 describe('ToolRuntime', () => {
-  it.each([{ mode: 'ptc' }, { maxParallelSubCalls: 4 }])('rejects removed execution configuration %j during plugin mounting', async (config) => {
+  it.each([{ mode: 'native' }, { mode: 'ptc' }, { mode: 'both' }, { maxParallelSubCalls: 4 }])('rejects removed execution configuration %j during plugin mounting', async (config) => {
     const ctx = new Context()
     try {
       await ctx.plugin(PersistedSessionDataService)
@@ -700,7 +700,7 @@ describe('ToolRuntime', () => {
       callId: brandString<ToolCallId>('nested'),
       name: 'meta-suppression',
       arguments: {},
-      parent: { token: Symbol('outer') as ToolExecutionToken, environment: undefined },
+      parent: { token: Symbol('outer') as ToolExecutionToken, host: undefined },
     })
     expect(direct.meta).toEqual({ card: true })
     expect(nested.meta).toEqual({ card: true })
@@ -729,7 +729,7 @@ describe('ToolRuntime', () => {
       async execute(_args, exec) {
         call += 1
         const nested = await executeToolFixture(ctx, {
-          signal: exec.signal, callId: brandString<ToolCallId>(`nested-${call}`), name: 'terminal-nested', arguments: {}, parent: { token: exec.token, environment: undefined },
+          signal: exec.signal, callId: brandString<ToolCallId>(`nested-${call}`), name: 'terminal-nested', arguments: {}, parent: { token: exec.token, host: undefined },
         })
         if (nested.concludesTurn) exec.concludeTurn()
         return nested.isError ? 'nested failed, composite recovered' : 'nested succeeded'
@@ -905,7 +905,7 @@ describe('ToolRuntime', () => {
       await ctx.plugin(ToolRuntime)
       await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(ApprovalService)
       ctx.tools.register(echoTool)
       return ctx
@@ -3091,17 +3091,17 @@ describe('defineTool validation (the runtime-validation Agent Note, part 1)', ()
     expect(tool.timeoutMs).toBe(30_000)
   })
 
-  it('attaches a declared environment mode to the definition and omits an undeclared one', () => {
+  it('attaches a declared host mode to the definition and omits an undeclared one', () => {
     const declared = defineContentToolFixture({
-      name: 'x', description: 'd', parameters: {}, environment: 'independent',
+      name: 'x', description: 'd', parameters: {}, host: 'independent',
       async execute() { return [{ type: 'text' as const, text: 'ok' }] },
     })
-    expect(declared.environment).toBe('independent')
+    expect(declared.host).toBe('independent')
     const undeclared = defineContentToolFixture({
       name: 'x', description: 'd', parameters: {},
       async execute() { return [{ type: 'text' as const, text: 'ok' }] },
     })
-    expect(undeclared).not.toHaveProperty('environment')
+    expect(undeclared).not.toHaveProperty('host')
   })
 
   it('omits timeoutMs when not declared', () => {

@@ -80,19 +80,22 @@ async function load(mode?: string): Promise<{ ctx: Context; root: string; model:
     ['@fixture/model', { inject: ['llm'], apply(ctx: Context) { ctx.effect(() => ctx.llm.registerAdapter(['fixture'], model)) } }],
     ['@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp', Provider],
   ])
-  const configPath = join(root, 'cordis.yml')
-  await writeFile(configPath, JSON.stringify([...modules.keys()].map(name => ({
-    id: name === '@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp' ? 'computer-use-driver' : undefined,
-    name,
-    config: name === '@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp'
-      ? {
+  const configFor = (name: string): Record<string, unknown> => {
+    if (name === '@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp') {
+      return {
         command: process.execPath,
         args: [fixture, root, ...(mode === undefined ? [] : [mode])],
         reconnect: { initialDelayMs: 20, maxDelayMs: 40, maxAttempts: 2 },
       }
-      : name === '@deepseek-ai/dsh-attachment-local'
-        ? { dshHome: root }
-        : name === '@deepseek-ai/dsh-agent-loop' ? { agents: [] } : {},
+    }
+    if (name === '@deepseek-ai/dsh-attachment-local') return { dshHome: root }
+    return {}
+  }
+  const configPath = join(root, 'cordis.yml')
+  await writeFile(configPath, JSON.stringify([...modules.keys()].map(name => ({
+    id: name === '@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp' ? 'computer-use-driver' : undefined,
+    name,
+    config: configFor(name),
   }))))
   const ctx = new Context()
   contexts.push(ctx)
@@ -139,7 +142,10 @@ describe('installed Cua Driver Loader composition', () => {
     const fibers = [...ctx.loader.entries()].flatMap(entry => entry.fiber === undefined ? [] : [entry.fiber])
     expect(fibers.every(fiber => fiber.state === FiberState.ACTIVE)).toBe(true)
     expect(ctx.computerUse.providerName).toBe('cua-driver-mcp')
-    const agent = await ctx.agentLoop.create(brandString<SessionId>('computer-use-composition'), { provider: 'fixture', model: 'vision' })
+    const { agent } = await ctx.agents.create({
+      sessionId: brandString<SessionId>('computer-use-composition'),
+      agentOptions: { provider: 'fixture', model: 'vision' },
+    })
     const idle = new Promise<void>((resolve) => {
       const dispose = ctx.on('agent/status', ({ agent: subject, status }) => {
         if (subject === agent && status === 'idle') { dispose(); resolve() }

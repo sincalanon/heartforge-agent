@@ -28,12 +28,25 @@ it('pins the latest successful attempt and finds the package job across pages', 
   expect(f.calls).toContain('repos/owner/repo/actions/runs/42/attempts/2')
 })
 
-it('routes a Windows package through its own configured machine target', () => {
+it.each([
+  ['win-x64', 'windows-package.yml', 'win-arm64'],
+  ['win-arm64', 'windows-arm64-package.yml', 'win-x64'],
+])('routes a %s package only to a machine authorized for its workflow', (target, workflow, other) => {
   const f = fixture()
-  f.run.path = '.github/workflows/windows-package.yml'
-  const routes = { mini: { label: 'dsh-windows', target: 'win-x64' } }
+  f.run.path = '.github/workflows/' + workflow
+  const routes = { mini: { label: 'dsh-windows', target } }
   expect(selectDesktopPackage('owner/repo', { package_run_id: '42' }, routes, f.api)).toMatchObject({ runnerLabel: 'dsh-windows' })
-  expect(() => selectDesktopPackage('owner/repo', { package_run_id: '42' }, f.routes, f.api)).toThrow(/no configured/u)
+  routes.mini.target = other
+  expect(() => selectDesktopPackage('owner/repo', { package_run_id: '42' }, routes, f.api)).toThrow(/no configured/u)
+})
+
+it('selects the Linux packaging attempt only on its configured machine', () => {
+  const f = fixture()
+  f.run.path = '.github/workflows/linux-package.yml'
+  const routes = { ubuntu: { target: 'linux-x64', label: 'dsh-ubuntu' } }
+  f.jobs[0]!.runner_name = 'ubuntu'
+  expect(selectDesktopPackage('owner/repo', { package_run_id: '42' }, routes, f.api)).toMatchObject({ runnerLabel: 'dsh-ubuntu' })
+  expect(() => selectDesktopPackage('owner/repo', { package_run_id: '42' }, f.routes, f.api)).toThrow('no configured')
 })
 
 it('selects an explicit old attempt without consulting the latest attempt', () => {
@@ -154,7 +167,7 @@ it('routes both Mac architectures to one machine without authorizing an unlisted
       .toMatchObject({ runnerName: 'mini', runnerLabel: 'dsh-mini' })
   }
   expect(() => selectDesktopPackage('owner/repo', { package_run_id: '42' }, f.routes, f.api)).toThrow(/no configured/u)
-  for (const target of [[], ['mac-x64', 'linux-x64']]) {
+  for (const target of [[], ['mac-x64', 'linux-arm64']]) {
     expect(() => selectDesktopPackage('owner/repo', { package_run_id: '42' }, { mini: { label: 'dsh-mini', target } }, f.api)).toThrow()
   }
 })

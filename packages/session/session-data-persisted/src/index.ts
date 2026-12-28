@@ -1,7 +1,7 @@
 /**
- * Persisted SessionData service (`ctx.sessionData`): Session events stay in
- * memory and are stored through the session persistence backend resolved in
- * the service's domain at each call.
+ * Resolves persistence and projection cache services per call. Validate each checkpoint by replaying its
+ * suffix. Discard a failed row and rebuild that key on first read without failing the open.
+ * @see [Open stored Session data](../README.md#open-stored-session-data)
  * @module @deepseek-ai/dsh-session-data-persisted
  */
 
@@ -11,37 +11,52 @@ import type { CheckSessionLogResult, SessionHeader, SessionId } from '@deepseek-
 import { appendInheritedSeedMarker, SESSION_DATA_CORRUPT, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type {
   ReadonlySessionData, SessionData, SessionDataCreateOptions, SessionDataReadOptions, SessionDataWriteOptions,
+  SessionStateKeySelection, SessionStateSnapshot,
 } from '@deepseek-ai/dsh-session-data'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionAccess, SessionHandle, SessionHandleReadResult } from '@deepseek-ai/dsh-session-persistence'
+import type { CachedSnapshotOptions } from '@deepseek-ai/dsh-session-projection-cache'
 import { validateSessionLog } from '@deepseek-ai/dsh-session-store'
 import { ReadonlyPersistedSessionData, PersistedSessionData } from './data.ts'
 
-/** {@link SessionDataService} whose data stores events through `ctx.sessionPersistence` when it is mounted. */
+/**
+ * {@link SessionDataService} whose data stores events through
+ * `ctx.sessionPersistence` when it is mounted, and whose persisted states are
+ * read from `ctx.sessionProjectionCache` when it is mounted; neither service is
+ * a declared injection.
+ */
 export class PersistedSessionDataService extends SessionDataService {
-  protected override async createData(header: SessionHeader, options: SessionDataCreateOptions): Promise<SessionData> {
+  protected override async createData(
+    header: SessionHeader,
+    options: SessionDataCreateOptions,
+  ): Promise<SessionData> {
     const { seed, inheritedEventCount, parentSource, signal } = options
     const log = checkSessionLog(header.id, header, seed, inheritedEventCount, 'snapshot')
     if (parentSource !== undefined) {
       appendInheritedSeedMarker(log)
-      // Storage receives the complete fork log at creation, so it must pass
+      // Storage commits the complete fork log at creation, so it must pass
       // surface replay before any byte is stored.
       validateSessionLog(log.header, log.events, log.inheritedEventCount, 'shared-frozen', this.ctx.get('sessions')?.messageProjections)
     }
     const persistence = this.ctx.get('sessionPersistence')
-    if (persistence === undefined) return new PersistedSessionData(log, this.ctx)
+    if (persistence === undefined) return new PersistedSessionData(log, this)
     const handle = await persistence.create(log.header, {
       inheritedEventCount: log.inheritedEventCount,
-      ...parentSource === undefined ? {} : { parentSource: { ...parentSource, events: log.events } },
+      ...parentSource === undefined ? {} : { parentSource: { ...parentSource, continuation: log.events.slice(parentSource.endSeq) } },
       ...signal === undefined ? {} : { signal },
     })
-    return new PersistedSessionData(log, this.ctx, { handle, storedCount: parentSource === undefined ? 0 : log.events.length })
+    return new PersistedSessionData(log, this, { handle, storedCount: parentSource === undefined ? 0 : log.events.length })
   }
 
   open(id: SessionId, options: SessionDataWriteOptions): Promise<SessionData>
   open(id: SessionId, options: SessionDataReadOptions): Promise<ReadonlySessionData>
-  open(id: SessionId, options: SessionDataWriteOptions | SessionDataReadOptions): Promise<ReadonlySessionData> {
-    return options.mode === 'write' ? this.openWrite(id, options.signal) : this.openRead(id, options.signal)
+  async open(id: SessionId, options: SessionDataWriteOptions | SessionDataReadOptions): Promise<ReadonlySessionData> {
+    // Checked before the handle opens so that an expired service touches no storage.
+    this.assertLive(id)
+    if (options.mode === 'read') return this.openRead(id, options.signal)
+    const { signal } = options
+    signal?.throwIfAborted()
+    return this.waitForWriter(id, this.openWrite(id, signal), signal)
   }
 
   /** Open a stored Session through the persistence backend mounted in this service's domain; the caller owns the handle. */
@@ -54,6 +69,7 @@ export class PersistedSessionDataService extends SessionDataService {
   private async openWrite(id: SessionId, signal: AbortSignal | undefined): Promise<SessionData> {
     const handle = await this.openHandle(id, 'write', signal)
     try {
+      signal?.throwIfAborted()
       // The read, crash repair, and closer write of the agent loop's resume
       // path. Semantic crash repair belongs above storage: persistence returns
       // the physically valid log; an interrupted final turn receives synthetic
@@ -65,11 +81,13 @@ export class PersistedSessionDataService extends SessionDataService {
         id, structuredClone(handle.header), [...read.events, ...closers], handle.inheritedEventCount, read.eventState,
       )
       if (closers.length > 0) await handle.append(closers)
-      return new PersistedSessionData(log, this.ctx, { handle, storedCount: log.events.length })
+      return new PersistedSessionData(log, this, { handle, storedCount: log.events.length })
     } catch (error: unknown) {
-      await handle.close().catch((_closeError: unknown) => {
-        // The open failure remains primary when releasing the write handle fails.
-      })
+      try {
+        await handle.close()
+      } catch (closeError) {
+        this.ctx.logger.warn(`Failed to close Session "${id}" after open failed: ${String(closeError)}`)
+      }
       throw error
     }
   }
@@ -98,7 +116,28 @@ export class PersistedSessionDataService extends SessionDataService {
     } catch (error: unknown) {
       throw new HarnessError(error instanceof Error ? error.message : 'unknown error', SESSION_DATA_CORRUPT, { cause: error })
     }
-    return new ReadonlyPersistedSessionData(log, this.ctx, { persistedEventCount: SessionLogOffset(stored.length) })
+    const data = new ReadonlyPersistedSessionData(log, this, { persistedEventCount: SessionLogOffset(stored.length) })
+    // Seed the cells from the cache rows that match this data, validating each row through the log;
+    // every key folds on its first read.
+    this.states.restoreFromCheckpoint(data, this.ctx.get('sessionProjectionCache')?.checkpointRowsFor(data) ?? {})
+    return data
+  }
+
+  /**
+   * Decode the stored rows `ctx.sessionProjectionCache` accepts for `header`;
+   * runs no transition and opens no log. The record must belong to the
+   * header's lifecycle at the header's Session format version, or at a lower
+   * one with `acceptLowerFormatVersion: true`. The State Map serves each selected row whose
+   * key is live at the row's `stateVersion` and whose state passes the
+   * `stateSchema`; `asOfSeq` is the lowest served row's seq.
+   */
+  override getStatesFromCache(
+    header: SessionHeader,
+    keys?: SessionStateKeySelection,
+    options?: CachedSnapshotOptions,
+  ): SessionStateSnapshot | undefined {
+    const rows = this.ctx.get('sessionProjectionCache')?.checkpointRowsForHeader(header, options)
+    return rows === undefined ? undefined : this.states.decodeCheckpoint(rows, keys)
   }
 }
 

@@ -19,15 +19,18 @@
     personaPrefix: >-
       You are a coding agent powered by the {{model}} model.
 
-# Full-text session search is opt-in (the base row's `openAt: never`). This
-# restatement keeps the Web values on one ephemeral in-memory index; a
-# deployment enabling content search overrides `openAt` to `first-search` in a
-# later patch layer, which defers the node:sqlite import and in-memory handle
-# to the first search so startup stays quiet.
+# The session-query index stays closed (the base row's `openAt: never`); this
+# restatement keeps the Web values on one ephemeral in-memory index.
 - id: session-query-sqlite
   config:
     path: ':memory:'
     openAt: never
+
+# The sidebar searches through ctx.sessionSearch; the Web Host brings its
+# index up to date in the background at startup.
+- id: session-search-sqlite
+  config:
+    warmup: true
 
 - id: typert-loader
   config:
@@ -40,22 +43,22 @@
 - insert:
     - id: desktop-product-telemetry
       name: '@deepseek-ai/dsh-host-product-telemetry-otel'
-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop' && (ctx.get('profileContext')?.name !== 'web' || !ctx.get('profileContext')?.runtimeVersion)"
       config:
         scheduledDelayMillis: 30000
         timeoutMillis: 15000
         exportTimeoutMillis: 20000
         shutdownTimeoutMillis: 2000
-        serviceName: heartforge-agent-desktop
-        serviceVersion: !!js process.env.DSH_CLIENT_VERSION
+        serviceName: !!js "ctx.get('profileContext')?.name === 'web' ? 'heartforge-agent-web' : 'heartforge-agent-desktop'"
+        serviceVersion: !!js "ctx.get('profileContext')?.name === 'web' ? ctx.get('profileContext').runtimeVersion : process.env.DSH_CLIENT_VERSION"
         endpoint: !!js process.env.DSH_PRODUCT_ANALYTICS_OTLP_URL
 
     - id: product-analytics
       name: '@deepseek-ai/dsh-client-product-analytics'
-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop' && (ctx.get('profileContext')?.name !== 'web' || !ctx.get('profileContext')?.runtimeVersion)"
       config:
         enabled: true
-        appVersion: !!js process.env.DSH_CLIENT_VERSION
+        appVersion: !!js "ctx.get('profileContext')?.name === 'web' ? ctx.get('profileContext').runtimeVersion : process.env.DSH_CLIENT_VERSION"
 
     # Host-owned default child route and route authorization, read at each
     # delegation. The Plugins page edits this settings namespace independently
@@ -364,6 +367,11 @@
       config:
         pythonEnvironment: !!js "ctx.get('profileContext')?.name === 'desktop' && process.env.DSH_PRIMARY_RUNTIME ? 'workspace-dependencies' : 'user'"
 
+    # Reusable read-only CodeMirror code viewer Factory (`code.viewer`), consumed
+    # by document previews and other surfaces.
+    - id: ui-code-viewer
+      name: '@deepseek-ai/dsh-client-ui-code-viewer'
+
     # The right Sidebar's document tab: bounded file reads with selectable
     # Markdown, code, HTML, PDF, Office, and plain-text renderers.
     - id: ui-sidebar-documentpreview
@@ -385,6 +393,12 @@
 
     - id: ui-settings-general
       name: '@deepseek-ai/dsh-client-ui-settings-general'
+
+    - id: device-hub
+      name: '@deepseek-ai/dsh-device-hub'
+
+    - id: ui-device-info
+      name: '@deepseek-ai/dsh-client-ui-device-info'
 
     - id: remote-connection
       name: '@deepseek-ai/dsh-client-remote-connection'
@@ -474,15 +488,15 @@
     - id: ui-directory-picker-native
       name: '@deepseek-ai/dsh-client-ui-directory-picker-native'
 
-    # Durable workflow lifecycle as an independent Chat node after the
-    # existing generic workflow tool row.
-    - id: ui-workflow-run
-      name: '@deepseek-ai/dsh-client-ui-workflow-run'
+    # Input triggers: the '/' | '@' pipeline, candidate menu, commands and reference sources.
+    - id: input-trigger
+      name: '@deepseek-ai/dsh-client-input-trigger'
 
-    # Input triggers: the '/' | '@' pipeline (ui-input-trigger), the command surface over
-    # it (ui-commands), and the reference sources (ui-skill / ui-reference).
     - id: ui-input-trigger
       name: '@deepseek-ai/dsh-client-ui-input-trigger'
+
+    - id: client-commands
+      name: '@deepseek-ai/dsh-client-commands'
 
     - id: ui-commands
       name: '@deepseek-ai/dsh-client-ui-commands'
@@ -548,6 +562,15 @@
 
     - id: ui-settings-session-log
       name: '@deepseek-ai/dsh-client-ui-settings-session-log'
+
+    # DeepSeek chat import: the owner-only upload route and the General
+    # settings row that opens the import dialog. An archive is staged in the
+    # cache directory while it is imported; a patch that replaces this config
+    # restates the directory, or archives go to the system temporary directory.
+    - id: deepseek-chat-import
+      name: '@deepseek-ai/dsh-deepseek-chat-import'
+      config:
+        stagingDirectory: !!js dshHomePath('cache', 'deepseek-chat-import')
 
     # The official settings pages: one companion package per host-plane
     # namespace, each registering its page into the Plugins page while the
@@ -673,12 +696,6 @@
   disabled: true
 
 - id: tool-subagent-fork
-  disabled: true
-
-- id: workflow-ptc
-  disabled: true
-
-- id: tool-workflow
   disabled: true
 
 - id: agent-instructions

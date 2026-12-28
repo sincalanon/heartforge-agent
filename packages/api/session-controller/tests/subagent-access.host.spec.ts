@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import type { RemoteAccessBinding } from '@deepseek-ai/dsh-api-remote-access'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -42,20 +42,20 @@ async function harness() {
   await ctx.plugin(TypertRegistry)
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(JsonlSessionPersistence, { root })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await mountWorkingDirectoryFixture(ctx)
   await createSessionTestController(ctx, { defaultModelSelection: () => ({ provider: 'mock', model: 'mock' }), cwd: root })
   await ctx.plugin(SubagentRuntime)
   ctx.subagents.registerProvider({
     name: 'test', inheritsParentContext: false,
-    capabilities: { agentOptions: true, agentPreset: false, outputSchema: false, depthLimit: false },
-    prepareContinuable: async () => ({}),
+    capabilities: { agentOptions: true, agentPreset: false, depthLimit: false },
+    continuable: true,
   })
   const adapter = new MockAdapter(['hang'])
   // User model selection accepts only catalog models.
   vi.spyOn(adapter, 'listModels').mockResolvedValue([{ provider: 'mock', id: 'selected', name: 'Selected' }])
   ctx.llm.registerAdapter(['mock'], adapter)
-  const parent = await ctx.agentLoop.create(brandString<SessionId>('parent'), { provider: 'mock', model: 'mock' })
+  const parent = await createTestAgent(ctx, brandString<SessionId>('parent'), { provider: 'mock', model: 'mock' })
   const run = await ctx.subagents.startActivation({
     provider: 'test', label: 'access target', delivery: 'caller',
     parent, prompt: [{ type: 'text', text: 'hold' }],

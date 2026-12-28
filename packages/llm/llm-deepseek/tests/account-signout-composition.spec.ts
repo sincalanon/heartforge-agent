@@ -3,12 +3,13 @@
  * stand-in: a sign-out ends the requests that carry its token, whether or not their route is still mounted.
  */
 import { once } from 'node:events'
-import { createServer } from 'node:http'
+import { createServer, type IncomingHttpHeaders } from 'node:http'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { Context } from '@deepseek-ai/cordis'
 import Include from '@deepseek-ai/cordis-plugin-include'
@@ -20,7 +21,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
 import DeepSeekAccount, { type AccountClientMetadata } from '@deepseek-ai/dsh-deepseek-account'
-import LlmRuntime, { type StreamChunk } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { APP_IDENTITY, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import * as AccountRoute from '@deepseek-ai/dsh-llm-deepseek-account'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 import { type SessionId } from '@deepseek-ai/dsh-session'
@@ -45,6 +46,7 @@ afterEach(async () => {
 
 /** One open Messages response of the stand-in. */
 interface OpenResponse {
+  readonly headers: IncomingHttpHeaders
   /** Text deltas written so far. */
   deltas: number
   /** Settles when the client closes the response. */
@@ -54,10 +56,12 @@ interface OpenResponse {
 /** Loopback DeepSeek stand-in: the account listing, the logout call, and Messages responses that stream until closed. */
 async function upstream() {
   const responses: OpenResponse[] = []
+  const listings: IncomingHttpHeaders[] = []
   const http = createServer((request, response) => {
     request.resume()
     request.once('end', () => {
       if (request.method === 'GET' && request.url === '/models') {
+        listings.push(request.headers)
         response.setHeader('content-type', 'application/json')
         response.end(JSON.stringify({ data: [{
           id: MODEL, name: 'DeepSeek-V4.1-Flash', context_window: 1_048_576, max_output_tokens: 100_000,
@@ -72,7 +76,7 @@ async function upstream() {
       }
       if (request.url !== '/anthropic/v1/messages') { response.writeHead(404).end('{}'); return }
       const closed = Promise.withResolvers<undefined>()
-      const open: OpenResponse = { deltas: 0, closed: closed.promise }
+      const open: OpenResponse = { headers: request.headers, deltas: 0, closed: closed.promise }
       responses.push(open)
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(sse([start, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }]))
@@ -97,7 +101,7 @@ async function upstream() {
     await vi.waitFor(() => { expect(responses[0]?.deltas).toBeGreaterThanOrEqual(from + count) }, { timeout: 10_000, interval: 5 })
     return responses[0]!
   }
-  return { origin: `http://127.0.0.1:${String(address.port)}`, streaming }
+  return { origin: `http://127.0.0.1:${String(address.port)}`, listings, streaming }
 }
 
 /** Boot the profile through the Loader with a signed-in account whose inference origin is the stand-in. */
@@ -112,7 +116,7 @@ async function boot(origin: string) {
     ['@deepseek-ai/dsh-llm', { module: LlmRuntime }], ['@deepseek-ai/dsh-session-store', { module: SessionStore }], ['@deepseek-ai/dsh-session-data-persisted', { module: PersistedSessionDataService }],
     ['@deepseek-ai/dsh-session-projection', { module: SessionProjectionRegistry }], ['@deepseek-ai/dsh-system-prompt', { module: SystemPrompt }],
     ['@deepseek-ai/dsh-tools', { module: ToolRuntime }], ['@deepseek-ai/dsh-tool-registry-native', { module: NativeToolRegistry }],
-    ['@deepseek-ai/dsh-agent', { module: AgentRegistry }], ['@deepseek-ai/dsh-agent-loop', { module: AgentLoop, config: { agents: [] } }],
+    ['@deepseek-ai/dsh-agent', { module: AgentRegistry }], ['@deepseek-ai/dsh-agent-loop', { module: AgentLoop, config: {} }],
     ['@deepseek-ai/dsh-credentials-local', { module: LocalCredentials, config: { path: join(home, '.credentials.yaml'), watch: false } }],
     ['@deepseek-ai/dsh-authorization', { module: AuthorizationService }],
     ['@deepseek-ai/dsh-deepseek-account', { module: DeepSeekAccount, config: {
@@ -158,9 +162,15 @@ it.each([
 ])('ends a streaming account turn at sign-out with the signed-out cause while its route is $route', async ({ disable }) => {
   const http = await upstream()
   const { ctx, disableRoute } = await boot(http.origin)
-  const agent = await ctx.agentLoop.create(brandString<SessionId>(`signout-${String(disable)}`), { provider: PROVIDER, model: MODEL })
+  const agent = await createTestAgent(ctx, brandString<SessionId>(`signout-${String(disable)}`), { provider: PROVIDER, model: MODEL })
   agent.followup(user())
-  await http.streaming(2)
+  const { headers } = await http.streaming(2)
+  const expectedHeaders = {
+    'x-dsh-auth-token': 'test-platform-grant', 'x-client-platform': 'web', 'x-client-version': APP_IDENTITY.version,
+  }
+  expect(headers).toMatchObject(expectedHeaders)
+  expect(headers).not.toHaveProperty('x-api-key')
+  expect(http.listings).toContainEqual(expect.objectContaining(expectedHeaders))
   if (disable) {
     // Disabling returns while the turn runs, and neither stops the turn nor closes its response.
     await disableRoute()

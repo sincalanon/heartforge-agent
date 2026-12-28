@@ -9,7 +9,7 @@ import type {
   SaveImageAttachment,
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
-import LlmRuntime, { createToolResultMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, type ReasoningEffortId, userAgent } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createToolResultMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, offloadedImageText, type ReasoningEffortId, requestImageHandleText, textOnlyImageText, userAgent } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -17,7 +17,7 @@ import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all'
 import { DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM, DEFAULT_MAX_REQUEST_IMAGE_BYTES, DEFAULT_MAX_REQUEST_IMAGES, resolveProfiles } from '../src/config.ts'
 import { memoryAuth } from './auth-double.ts'
 import { assemble } from './assemble.ts'
-import { anthropicTextEvents, closeMockServers, mockServer, textEvents } from './mock-server.ts'
+import { anthropicFrame, anthropicMessageStart, anthropicTextEvents, closeMockServers, mockServer, textEvents } from './mock-server.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 afterEach(async () => {
@@ -245,6 +245,30 @@ describe('PiAiAdapter provider routing', () => {
     expect(server.requests).toHaveLength(2)
   })
 
+  it('disables thinking or sends the configured budget on Qwen Token Plan', async () => {
+    const server = await mockServer([{ events: textEvents }, { events: textEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    const provider = 'qwen-token-plan'
+    await ctx.plugin(LlmPiAi, { providers: {
+      [provider]: { apiKeyEnv: 'PI_TEST_KEY', baseURL: server.url, reasoning: 'high', thinkingBudgets: { high: 2500 } },
+    } })
+
+    const off = await assemble(ctx, {
+      provider, model: 'deepseek-v4.1-flash', messages: [], reasoningEffort: brandString<ReasoningEffortId>('off'),
+    })
+    expect(off.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({ enable_thinking: false })
+    expect(server.requests[0]).not.toHaveProperty('reasoning_effort')
+    expect(server.requests[0]).not.toHaveProperty('thinking_budget')
+
+    const enabled = await assemble(ctx, { provider, model: 'qwen3.7-max', messages: [] })
+    expect(enabled.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[1]).toMatchObject({ enable_thinking: true, thinking_budget: 2500 })
+    expect(server.requests[1]).not.toHaveProperty('reasoning_effort')
+  })
+
   it('preserves omitted profile options when constructing the adapter directly', async () => {
     const server = await mockServer([{ events: textEvents }])
     const ctx = new Context()
@@ -375,6 +399,15 @@ describe('PiAiAdapter provider routing', () => {
     })
     await ctx.plugin(LateAttachmentStore)
     await ctx.plugin(MappedFileSystem)
+
+    const pricing = ctx.llm.imageRequestPricing('openai', 'gpt-4.1')
+    const access = { readonlyPath: MODEL_IMAGE_PATH }
+    expect(pricing?.priceImages([{ type: 'image', attachment: ref }, { type: 'image', attachment: ref, offloaded: true }]))
+      .toEqual([
+        { visualTokens: 1372, text: requestImageHandleText(ref, ref, access) },
+        { visualTokens: 0, text: offloadedImageText(ref, access) },
+      ])
+    expect(readImageRequest).not.toHaveBeenCalled()
 
     const result = await assemble(ctx, {
       provider: 'openai',
@@ -516,6 +549,30 @@ describe('PiAiAdapter provider routing', () => {
     expect(result.finish).toEqual({ kind: 'error', failure: { message: rendered(error), code: 'SERVER', status: 500 } })
   })
 
+  it('classifies a Claude generation that cannot match a strict schema as SERVER', async () => {
+    vi.stubEnv('PI_TEST_KEY', 'test-key')
+    const server = await mockServer([{ events: [
+      anthropicMessageStart,
+      anthropicFrame({
+        type: 'message_delta', delta: { stop_reason: 'schema_enforcement_failed', stop_sequence: null }, usage: { output_tokens: 1 },
+      }),
+      anthropicFrame({ type: 'message_stop' }),
+    ] }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: { gateway: { apiKeyEnv: 'PI_TEST_KEY', api: 'anthropic-messages', baseURL: server.url, models: [{ id: 'claude-opus-5-6' }] } },
+    })
+    const result = await assemble(ctx, {
+      provider: 'gateway', model: 'claude-opus-5-6', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'SERVER' } })
+    const policy = ctx.llm.providerRetryPolicy('gateway')
+    expect(policy.mode === 'normal' && policy.retryableCodes.includes('SERVER')).toBe(true)
+    expect(server.requests).toHaveLength(1)
+  })
+
   it('reports the retry delay and request identifier of a rate-limited response', async () => {
     const server = await mockServer([{
       status: 429,
@@ -638,6 +695,21 @@ describe('provider profile lifecycle', () => {
     expect(models.every(model => model.provider === 'openai')).toBe(true)
     const info = await ctx.llm.resolveModelInfo('openai', 'gpt-4.1')
     expect(typeof info.context?.contextWindow).toBe('number')
+  })
+
+  it.each([
+    { provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { provider: 'openai-codex', efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  ])('offers the reasoning levels and conversation updates of GPT-6.3 Astra on $provider', async ({ provider, efforts }) => {
+    const info = await adapterOf({ [provider]: {} }).resolveModel(provider, 'gpt-6.3-astra')
+    expect(info.reasoning?.efforts.map(effort => effort.id)).toEqual(efforts)
+    expect(info).toMatchObject({ systemPromptUpdate: 'in-history', toolUpdate: 'addition-only' })
+  })
+
+  it.each(['claude-opus-5-6', 'claude-sonnet-5-6'])('offers the reasoning levels and conversation updates of %s', async (model) => {
+    const info = await adapterOf({ anthropic: {} }).resolveModel('anthropic', model)
+    expect(info.reasoning?.efforts.map(effort => effort.id)).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    expect(info).toMatchObject({ systemPromptUpdate: 'in-history', toolUpdate: 'in-history' })
   })
 
   it('exposes pi-ai model thinking levels verbatim', async () => {
@@ -1420,6 +1492,41 @@ it.each([
   } else await expect(adapter.listModels('deepseek')).rejects.toBe(error)
 })
 
+it('prices each occurrence for the selected gateway model without reading image bytes', () => {
+  const adapter = adapterOf({ gateway: {
+    api: 'openai-completions', baseURL: 'https://gateway.invalid', requestImageMaxDimension: 800,
+    models: [{ id: 'vision', input: ['text', 'image'] }, { id: 'text', input: ['text'] }],
+  } })
+  const ref = { ...IMAGE_REF, width: 1600, height: 1000 }
+  const image = { type: 'image', attachment: ref } as const
+  const images = [image, { ...image, offloaded: true }, image] as const
+  const handle = requestImageHandleText(ref, { width: 800, height: 500 })
+  expect(adapter.imageRequestPricing('gateway', 'vision')?.priceImages(images)).toEqual([
+    { visualTokens: 1372, text: handle },
+    { visualTokens: 0, text: offloadedImageText(ref) },
+    { visualTokens: 1372, text: handle },
+  ])
+  expect(adapter.imageRequestPricing('gateway', 'text')?.priceImages(images)).toEqual(
+    images.map(() => ({ visualTokens: 0, text: textOnlyImageText(ref) })),
+  )
+  expect(adapter.imageRequestPricing('gateway', 'missing')).toBeUndefined()
+})
+
+it.each([
+  [430, 8192, 105, 2000],
+  [8192, 430, 2000, 105],
+  [2000, 430, 2000, 430],
+])('limits a %ix%i image on a custom route without catalog metadata', (width, height, targetWidth, targetHeight) => {
+  const adapter = adapterOf({ gateway: {
+    api: 'anthropic-messages', baseURL: 'https://gateway.invalid', models: [{ id: 'vision', input: ['text', 'image'] }],
+  } })
+  const ref = { ...IMAGE_REF, width, height }
+  const expected = { width: targetWidth, height: targetHeight }
+  expect(adapter.imageRequestTarget('gateway', 'vision', ref)).toMatchObject(expected)
+  expect(adapter.imageRequestPricing('gateway', 'vision')?.priceImages([{ type: 'image', attachment: ref }]))
+    .toMatchObject([{ text: requestImageHandleText(ref, expected) }])
+})
+
 it('resolves the exact pi-ai image budget for screenshot coordinates', () => {
   const adapter = adapterOf({ deepseek: { apiKeyEnv: 'PI_TEST_KEY', requestImagePixelBudget: 10_000, requestImageMaxBytes: 50_000 } })
   expect(adapter.imageRequestTarget('deepseek', 'deepseek-flash', { ...IMAGE_REF, width: 1000, height: 1000 }))
@@ -1455,11 +1562,15 @@ it.each([
   })
   const ref = { ...IMAGE_REF, width: 1146, height: 3657 }
   expect(adapter.imageRequestTarget('anthropic', 'claude-sonnet-4-6', ref)).toEqual(expected)
+  const pricing = adapter.imageRequestPricing('anthropic', 'claude-sonnet-4-6')
   const prepared = await adapter.prepareCall('anthropic', 'claude-sonnet-4-6')
   providers = { anthropic: { ...providers['anthropic'], requestImageMaxDimension: 777, requestImageMaxBytes: 333 } }
   expect(adapter.imageRequestTarget('anthropic', 'claude-sonnet-4-6', ref)).toMatchObject({
     height: 777, maxImageBytes: 333, imageTargetBytes: 333,
   })
+  expect(pricing?.priceImages([{ type: 'image', attachment: ref }])).toEqual([
+    { visualTokens: 1372, text: requestImageHandleText(ref, expected) },
+  ])
   const messages = Array.from({ length: 22 }, () => createUserMessage({ content: [{ type: 'image', attachment: ref }], source: { kind: 'user' } }))
   const chunks: unknown[] = []
   for await (const chunk of prepared.stream({ provider: 'anthropic', model: 'claude-sonnet-4-6', messages })) chunks.push(chunk)

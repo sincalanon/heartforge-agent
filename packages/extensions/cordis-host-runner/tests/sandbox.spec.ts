@@ -16,7 +16,7 @@ describe('dynamic tool declaration boundary', () => {
   it.each([
     [42, 'options must be an object'],
     [{ parameters: {}, guidance: { order: 'TOOL_READ', text: 'Use me.' } }, 'does not accept guidance; describe the tool in its description and parameter descriptions'],
-    [{ parameters: {}, environment: 'independent' }, 'does not accept environment; a runtime-written tool runs only on this host'],
+    [{ parameters: {}, host: 'independent' }, 'does not accept host; a runtime-written tool runs only on this host'],
     [{ parameters: {} }, 'output must declare { schema, render, presentationMeta? }'],
     [{ parameters: {}, output: { schema: { type: 'json' } }, execute: async (): Promise<null> => null }, 'output.render must be a function'],
     [{ parameters: {}, output: { schema: { type: 'json' }, render: () => [] }, execute: true }, 'execute must be a function'],
@@ -120,19 +120,38 @@ describe('sandbox isolation and Node-API traps', () => {
     expect(running(harness.runner, AGENT_A)).toEqual([{ id: 'probe-1', running: false }])
   })
 
-  it('lets a host half schedule through the cordis timer service (inject: [\'timer\'])', async () => {
+  it('lets a host half schedule through the cordis timer service (inject: [\'std:timer\'])', async () => {
     const harness = await setup()
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const id = await mount(harness, `
       return {
         name: 'ticker',
-        inject: ['timer'],
+        inject: ['std:timer'],
         apply(ctx) {
           ctx.setTimeout(() => console.log('tick'), 10)
         },
       }
     `)
     await new Promise(resolve => setTimeout(resolve, 50))
+    expect(log).toHaveBeenCalledWith(`[cordis:${id}]`, 'tick')
+    vi.restoreAllMocks()
+  })
+
+  it('lets a host half reach the timer service as ctx.std.timer after injecting std:timer', async () => {
+    const harness = await setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const id = await mount(harness, `
+      return {
+        name: 'std-ticker',
+        inject: ['std:timer'],
+        apply(ctx) {
+          console.log('declared', 'timer' in ctx.std)
+          ctx.std.timer.timeout(() => console.log('tick'), 10)
+        },
+      }
+    `)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(log).toHaveBeenCalledWith(`[cordis:${id}]`, 'declared', true)
     expect(log).toHaveBeenCalledWith(`[cordis:${id}]`, 'tick')
     vi.restoreAllMocks()
   })

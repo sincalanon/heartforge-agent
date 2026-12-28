@@ -5,7 +5,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context, symbols, type EffectMeta, type Fiber } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import { type SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -20,7 +20,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { MockAdapter, textResponse } from './mock-adapter.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, checkpointRowsOf, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 async function harnessWithLoop(adapter: MockAdapter = new MockAdapter([textResponse('ok')])): Promise<{ ctx: Context; loopFiber: Fiber }> {
   const ctx = new Context()
@@ -32,7 +32,7 @@ async function harnessWithLoop(adapter: MockAdapter = new MockAdapter([textRespo
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  const loopFiber = await ctx.plugin(AgentLoop, { agents: [] })
+  const loopFiber = await ctx.plugin(AgentLoop, {})
   ctx.llm.registerAdapter(['mock'], adapter)
   return { ctx, loopFiber }
 }
@@ -83,7 +83,7 @@ describe('agent scope lifecycle', () => {
       order.push('created:end')
     })
     ctx.on('agent/created', () => { order.push('created:second') })
-    const creating = ctx.agentLoop.create(brandString<SessionId>('serial-start')).then((agent) => {
+    const creating = createTestAgent(ctx, brandString<SessionId>('serial-start')).then((agent) => {
       order.push('ready')
       return agent
     })
@@ -237,7 +237,7 @@ describe('agent scope lifecycle', () => {
     thrown = createFailure
     let createCaught: unknown
     try {
-      await ctx.agentLoop.create(brandString<SessionId>('unknown-create'))
+      await createTestAgent(ctx, brandString<SessionId>('unknown-create'))
     } catch (error: unknown) {
       createCaught = error
     }
@@ -256,7 +256,7 @@ describe('agent scope lifecycle', () => {
 
   it('tags agent.ctx with the Agent scope key', async () => {
     const ctx = await harness()
-    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
+    const agent = await createTestAgent(ctx, brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
     expect(scopeOf(agent.ctx)).toBe(agent)
     await agent.whenIdle()
   })
@@ -292,7 +292,7 @@ describe('agent scope lifecycle', () => {
     const { ctx, loopFiber } = await harnessWithLoop()
     onTestFinished(() => ctx.fiber.dispose())
     const cold = await createLiveSession(ctx, { id: brandString<SessionId>('projection-before-any-agent') })
-    expect(ctx.sessionProjections.snapshot(cold).values.inbox).toEqual({ 'next-turn': [], 'next-step': [] })
+    expect(ctx.sessionProjections.getProjections(cold).values.inbox).toEqual({ 'next-turn': [], 'next-step': [] })
     let first!: Awaited<ReturnType<typeof ctx.agents.create>>
     let second!: Awaited<ReturnType<typeof ctx.agents.create>>
     const firstOwner = await ctx.plugin(Object.assign(async (inner: Context) => {
@@ -308,27 +308,27 @@ describe('agent scope lifecycle', () => {
       })
     }, { inject: ['agents'] }))
 
-    expect(ctx.sessionProjections.checkpoint(first.agent.session).inbox?.val).toBeDefined()
+    expect(checkpointRowsOf(ctx, first.agent.session).inbox?.val).toBeDefined()
     await firstOwner.dispose()
-    expect(ctx.sessionProjections.checkpoint(second.agent.session).inbox?.val).toBeDefined()
+    expect(checkpointRowsOf(ctx, second.agent.session).inbox?.val).toBeDefined()
     await secondOwner.dispose()
-    expect(ctx.sessionProjections.checkpoint(second.agent.session).inbox?.val).toBeDefined()
+    expect(checkpointRowsOf(ctx, second.agent.session).inbox?.val).toBeDefined()
 
     await Promise.all([first.dispose(), second.dispose()])
-    const row = ctx.sessionProjections.checkpoint(second.agent.session).inbox
-    const coldRow = ctx.sessionProjections.checkpoint(cold).inbox
+    const row = checkpointRowsOf(ctx, second.agent.session).inbox
+    const coldRow = checkpointRowsOf(ctx, cold).inbox
     await loopFiber.dispose()
     cold.append('turn/start', { turn: 1 })
     // The released unit keeps each Session's last row and folds no event after the unload.
-    expect(ctx.sessionProjections.checkpoint(second.agent.session)).toHaveProperty('inbox', row)
-    expect(ctx.sessionProjections.checkpoint(cold)).toHaveProperty('inbox', coldRow)
-    expect(ctx.sessionProjections.checkpoint(await createLiveSession(ctx, { id: brandString<SessionId>('projection-after-unload') }))).not.toHaveProperty('inbox')
+    expect(checkpointRowsOf(ctx, second.agent.session)).toHaveProperty('inbox', row)
+    expect(checkpointRowsOf(ctx, cold)).toHaveProperty('inbox', coldRow)
+    expect(checkpointRowsOf(ctx, await createLiveSession(ctx, { id: brandString<SessionId>('projection-after-unload') }))).not.toHaveProperty('inbox')
   })
 
   it('agent.ctx listeners hear only their own agent (scoped dispatch end to end)', async () => {
     const ctx = await harness(new MockAdapter([textResponse('one'), textResponse('two')]))
-    const a = await ctx.agentLoop.create(brandString<SessionId>('a'), { provider: 'mock', model: 'mock' })
-    const b = await ctx.agentLoop.create(brandString<SessionId>('b'), { provider: 'mock', model: 'mock' })
+    const a = await createTestAgent(ctx, brandString<SessionId>('a'), { provider: 'mock', model: 'mock' })
+    const b = await createTestAgent(ctx, brandString<SessionId>('b'), { provider: 'mock', model: 'mock' })
 
     const heard: string[] = []
     a.ctx.on('agent/status', ({ agent: subject, status }) => void heard.push(`a-sees:${subject.id}:${status}`))
@@ -655,7 +655,7 @@ describe('agent scope lifecycle', () => {
 
     // The mid-setup unload races publication: create either rejects or its
     // published agent is torn straight back down — both leave no state.
-    await ctx.agentLoop.create(brandString<SessionId>('config-scope-race'), { provider: 'mock', model: 'mock' })
+    await createTestAgent(ctx, brandString<SessionId>('config-scope-race'), { provider: 'mock', model: 'mock' })
       .then(() => undefined, () => undefined)
     await unloading
     expect(ctx.agents.get(brandString<SessionId>('config-scope-race')) === undefined).toBe(true)
@@ -667,9 +667,9 @@ describe('agent scope lifecycle', () => {
     const ctx = await harness()
     const id = brandString<SessionId>('config-prepare-failure')
 
-    await expect(ctx.agentLoop.create(id, { provider: 'mock', model: 'mock' }, { cwd: 'relative' }))
+    await expect(createTestAgent(ctx, id, { provider: 'mock', model: 'mock' }, { cwd: 'relative' }))
       .rejects.toThrow(/absolute path/)
-    const replacement = await ctx.agentLoop.create(id, { provider: 'mock', model: 'mock' }, { cwd: '/recovered' })
+    const replacement = await createTestAgent(ctx, id, { provider: 'mock', model: 'mock' }, { cwd: '/recovered' })
     expect(ctx.agents.get(id)).toBe(replacement)
     await replacement.whenIdle()
     await ctx.fiber.dispose()
@@ -700,7 +700,6 @@ describe('agent scope lifecycle', () => {
 
   it('AgentLoop unload is a structural co-owner of every live programmatic agent', async () => {
     const { ctx, loopFiber } = await harnessWithLoop()
-    const loop = ctx.agentLoop
     const sessionId = brandString<SessionId>('factory-live')
     const handle = await ctx.agents.create({
       sessionId: brandString<SessionId>('factory-live-s'),
@@ -715,9 +714,9 @@ describe('agent scope lifecycle', () => {
     // The consumer handle shares the provider's completed quiescence boundary.
     await handle.dispose()
 
-    await expect(loop.createAgent(ctx, {
+    await expect(ctx.agents.create({
       sessionId: brandString<SessionId>('factory-inactive-s'),
-    })).rejects.toThrow(/agent loop is not active|inactive context/)
+    })).rejects.toThrow(/no agent factory registered/)
     await ctx.fiber.dispose()
   })
 
@@ -916,34 +915,6 @@ describe('agent scope lifecycle', () => {
     await retry.dispose()
   })
 
-  it('rejects an exotic durable seed before publishing either object', async () => {
-    const ctx = await harness()
-    const published: string[] = []
-    ctx.on('session/created', () => { published.push('session') })
-    ctx.on('agent/created', () => { published.push('agent') })
-    class ExoticData { readonly value = 'not durable JSON' }
-    const seed = [{
-      seq: 0,
-      type: 'test/exotic-seed',
-      data: new ExoticData(),
-    }] as unknown as SessionEvent[]
-
-    await expect(ctx.agents.create({
-      sessionId: brandString<SessionId>('exotic-seed-session'),
-      agentOptions: { provider: 'mock', model: 'mock' },
-      seed,
-    })).rejects.toThrow(/seed event at index 0 is not losslessly JSON-serializable/)
-
-    expect(published).toEqual([])
-    expect(ctx.agents.get(brandString<SessionId>('exotic-seed-session'))).toBeUndefined()
-    expect(ctx.sessions.get(brandString<SessionId>('exotic-seed-session'))).toBeUndefined()
-    const retry = await ctx.agents.create({
-      sessionId: brandString<SessionId>('exotic-seed-session'),
-      agentOptions: { provider: 'mock', model: 'mock' },
-    })
-    await retry.dispose()
-  })
-
   it('a throwing session/created listener disposes the scope (pre-nesting rollback window)', async () => {
     const ctx = await harness()
     let boom = true
@@ -1001,7 +972,7 @@ describe('agent scope lifecycle', () => {
       }
     })
 
-    await expect(ctx.agentLoop.create(brandString<SessionId>('config-bad'), { provider: 'mock', model: 'mock' }))
+    await expect(createTestAgent(ctx, brandString<SessionId>('config-bad'), { provider: 'mock', model: 'mock' }))
       .rejects.toThrow('config publish failed')
     await expect.poll(() => ctx.agents.get(brandString<SessionId>('config-bad')) === undefined).toBe(true)
     await expect.poll(() => ctx.sessions.list().length).toBe(sessionsBefore)
@@ -1016,8 +987,8 @@ describe('agent scope lifecycle', () => {
 
   it('agentEvents fuses carrier and subject for custom drivers', async () => {
     const ctx = await harness()
-    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
-    const other = await ctx.agentLoop.create(brandString<SessionId>('a2'), { provider: 'mock', model: 'mock' })
+    const agent = await createTestAgent(ctx, brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
+    const other = await createTestAgent(ctx, brandString<SessionId>('a2'), { provider: 'mock', model: 'mock' })
     const heard: string[] = []
     agent.ctx.on('agent/error', ({ agent: subject, turn }) => void heard.push(`${subject.id}:${turn}`))
 

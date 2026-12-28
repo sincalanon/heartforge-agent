@@ -36,10 +36,10 @@
       "path": "../../fs/fs-local"
     },
     {
-      "path": "../../fs/fs-env"
+      "path": "../../experimental/exec-host"
     },
     {
-      "path": "../../experimental/environment"
+      "path": "../../experimental/exec-host-policy"
     },
     {
       "path": "../../util/home-paths"

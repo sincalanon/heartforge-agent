@@ -38,7 +38,7 @@ import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjections from '@deepseek-ai/dsh-session-projection'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
   }
@@ -46,8 +46,7 @@ declare module '@deepseek-ai/dsh-llm' {
 
 /** Node runtime program formats each `run_code` case runs under; `complete` renders a statement producing the program value. */
 const PTC_MODES = [
-  { mode: 'per-call', config: { executionMode: 'per-call' }, complete: (expression: string) => `return ${expression}` },
-  { mode: 'scoped REPL', config: { executionMode: 'persistent-in-memory', replScoped: true }, complete: (expression: string) => expression },
+  { mode: 'scoped REPL', config: {}, complete: (expression: string) => expression },
 ] as const satisfies readonly { mode: string; config: NodeRuntimeConfig; complete: (expression: string) => string }[]
 type PtcMode = typeof PTC_MODES[number]
 
@@ -520,7 +519,7 @@ describe('nested-call skip', () => {
     ctx.tools.register(textTool('nested', body))
     const nested = {
       ...exec('nested'),
-      parent: { token: Symbol('outer') as ToolExecutionToken, environment: undefined },
+      parent: { token: Symbol('outer') as ToolExecutionToken, host: undefined },
     }
     const result = await executeToolFixture(ctx, nested)
     expect(textOf(result.content)).toBe(body)

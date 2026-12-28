@@ -37,6 +37,9 @@
       "path": "../store"
     },
     {
+      "path": "../ui-code-viewer"
+    },
+    {
       "path": "../ui-dockkit"
     },
     {
@@ -62,6 +65,9 @@
     },
     {
       "path": "../../util/workspace-path"
+    },
+    {
+      "path": "../../session/working-directory"
     },
     {
       "path": "../connection/tsconfig.client.json"

@@ -4,7 +4,7 @@ import type { Branded } from '@deepseek-ai/dsh-brand'
 import { changeRequestKey } from '@deepseek-ai/dsh-experimental-forge'
 import type {
   ChangeRequestAutoMerge, ChangeRequestBrief, ChangeRequestCheck, ChangeRequestKey, ChangeRequestRef, ChangeRequestReviewer,
-  ChangeRequestSnapshot, CheckState, ChecksRollup,
+  ChangeRequestSnapshot, ChangeRequestStateChange, CheckState, ChecksRollup,
   ForgeCheckId, ForgeFailure, ForgeRepository, Mergeability, MergeMethod, ReviewDecision, ReviewVerdict,
 } from '@deepseek-ai/dsh-experimental-forge'
 import { z } from 'zod'
@@ -39,6 +39,7 @@ function pullRequestFields(threads: number): string {
   return `id number url title state isDraft updatedAt closedAt
   author { login }
   headRefName headRefOid baseRefName baseRefOid additions deletions mergeable mergeStateStatus reviewDecision viewerCanUpdateBranch
+  viewerCanUpdate viewerCanClose viewerCanReopen
   canBeRebased
   viewerCanEnableAutoMerge viewerCanDisableAutoMerge isMergeQueueEnabled autoMergeRequest { mergeMethod enabledBy { login } }
   reviewThreads(first: ${threads}) { ${THREAD_FIELDS} }
@@ -180,6 +181,9 @@ const pullRequestSchema = z.object({
   mergeStateStatus: z.string(),
   reviewDecision: z.string().nullable(),
   viewerCanUpdateBranch: z.boolean(),
+  viewerCanUpdate: z.boolean(),
+  viewerCanClose: z.boolean(),
+  viewerCanReopen: z.boolean(),
   canBeRebased: z.boolean(),
   viewerCanEnableAutoMerge: z.boolean(),
   viewerCanDisableAutoMerge: z.boolean(),
@@ -556,14 +560,16 @@ export function mapPullRequestCommitsResponse(body: unknown): PullRequestCommits
  * @param body - parsed JSON printed by `gh api graphql`.
  * @param repository - repository that was queried.
  * @param branch - head branch that was queried.
- * @returns open non-fork change requests for `branch`, or none when it is the default branch.
- * @throws when the response is malformed or the repository is not visible.
+ * @returns open non-fork change requests for `branch`, or none when it is the default branch; a `not-found` failure
+ * when the signed-in user cannot see the repository; undefined when the response lacks the fields of the lookup.
  */
-export function mapHeadResponse(body: unknown, repository: ForgeRepository, branch: string): ChangeRequestRef[] {
+export function mapHeadResponse(
+  body: unknown, repository: ForgeRepository, branch: string,
+): ChangeRequestRef[] | ForgeFailure | undefined {
   const parsed = headSchema.safeParse(body)
-  if (!parsed.success) throw new Error('forge-github: unexpected GitHub response to the head branch lookup')
+  if (!parsed.success) return undefined
   const found = parsed.data.data.repository
-  if (found === null) throw new Error(`forge-github: repository ${repository.owner}/${repository.name} is not visible`)
+  if (found === null) return { code: 'not-found', message: `forge-github: repository ${repository.owner}/${repository.name} is not visible` }
   if (found.defaultBranchRef?.name === branch) return []
   return found.pullRequests.nodes.filter(node => !node.isCrossRepository).map(node => ({ repository, number: node.number }))
 }
@@ -630,6 +636,7 @@ function toSnapshot(
     title: node.title,
     state: changeRequestState(node.state),
     draft: node.isDraft,
+    stateChanges: stateChanges(node),
     author: node.author?.login ?? null,
     headBranch: node.headRefName,
     headSha: node.headRefOid,
@@ -742,6 +749,21 @@ function autoMergeOf(node: PullRequestNode): ChangeRequestAutoMerge {
     enabledBy: request?.enabledBy?.login ?? null,
     canEnable: node.viewerCanEnableAutoMerge && !node.isMergeQueueEnabled,
     canDisable: node.viewerCanDisableAutoMerge,
+  }
+}
+
+/**
+ * The changes of state GitHub accepts from the viewer now: a draft becomes ready and a ready pull request a draft for
+ * whoever may edit it, an open one closes, and a closed one reopens.
+ */
+function stateChanges(node: PullRequestNode): ChangeRequestStateChange[] {
+  switch (node.state) {
+    case 'OPEN': {
+      const flag: ChangeRequestStateChange = node.isDraft ? 'ready' : 'draft'
+      return [...node.viewerCanUpdate ? [flag] : [], ...node.viewerCanClose ? ['close' as const] : []]
+    }
+    case 'CLOSED': return node.viewerCanReopen ? ['reopen'] : []
+    case 'MERGED': return []
   }
 }
 

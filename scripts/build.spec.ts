@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildCompiler, buildGates, parseBuildArguments } from './build.ts'
+import { animatorBuild, buildCompiler, buildGates, parseBuildArguments } from './build.ts'
 import { compilerDisplayCommand, describeCompiler, implementationArgs, resolveCompiler } from './typescript-compiler.ts'
 
 const root = resolve(import.meta.dirname, '..')
@@ -68,13 +68,13 @@ describe('repository build CLI', () => {
   })
 
   it.each([
-    [{}, 'typescript7', 'typescript6'],
-    [{ CI: 'true' }, 'typescript7', 'typescript6'],
-    [{ DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: '1', CI: 'true' }, 'typescript6', 'typescript7'],
-    [{ DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: '1' }, 'typescript6', 'tsrs'],
-    [{ CI: 'true', DSH_TYPESCRIPT_COMPILER: 'typescript7' }, 'typescript6', 'typescript7'],
-    [{ DSH_TYPESCRIPT_COMPILER: 'tsrs' }, 'typescript6', 'tsrs'],
-    [{ DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: '1', DSH_TYPESCRIPT_COMPILER: 'typescript6' }, 'typescript7', 'typescript6'],
+    [{}, 'typescript6', 'tsrs'],
+    [{ CI: 'true' }, 'typescript6', 'typescript7'],
+    [{ DSH_LEGACY_TYPESCRIPT_COMPILER: '1', CI: 'true' }, 'typescript7', 'typescript6'],
+    [{ DSH_LEGACY_TYPESCRIPT_COMPILER: '1' }, 'typescript7', 'typescript6'],
+    [{ DSH_TYPESCRIPT_COMPILER: 'typescript7' }, 'typescript6', 'typescript7'],
+    [{ CI: 'true', DSH_TYPESCRIPT_COMPILER: 'typescript6' }, 'typescript7', 'typescript6'],
+    [{ DSH_LEGACY_TYPESCRIPT_COMPILER: '1', DSH_TYPESCRIPT_COMPILER: 'tsrs' }, 'typescript6', 'tsrs'],
   ] as const)('cross-checks the build of %j with %s', (selection, expected, builds) => {
     const env: NodeJS.ProcessEnv = { ...selection }
     const { compiler, description } = buildCompiler(true, env)
@@ -85,23 +85,23 @@ describe('repository build CLI', () => {
   })
 
   it.each([
-    [{}, 'typescript6', ''],
-    [{ CI: 'true' }, 'typescript6', ''],
-    [{ DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: '1' }, 'tsrs', ' (DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER=1)'],
-    [{ DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: '1', CI: 'true' }, 'typescript7', ' (DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER=1)'],
-    [{ DSH_TYPESCRIPT_COMPILER: 'tsrs' }, 'tsrs', ''],
-    [{ DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: '1', CI: 'true', DSH_TYPESCRIPT_COMPILER: 'typescript6' }, 'typescript6', ''],
+    [{}, 'tsrs', ''],
+    [{ CI: 'true' }, 'typescript7', ''],
+    [{ DSH_LEGACY_TYPESCRIPT_COMPILER: '1' }, 'typescript6', ' (DSH_LEGACY_TYPESCRIPT_COMPILER=1)'],
+    [{ DSH_LEGACY_TYPESCRIPT_COMPILER: '1', CI: 'true' }, 'typescript6', ' (DSH_LEGACY_TYPESCRIPT_COMPILER=1)'],
+    [{ DSH_TYPESCRIPT_COMPILER: 'typescript6' }, 'typescript6', ''],
+    [{ DSH_LEGACY_TYPESCRIPT_COMPILER: '1', CI: 'true', DSH_TYPESCRIPT_COMPILER: 'tsrs' }, 'tsrs', ''],
   ] as const)('resolves %j to %s for a build, with the start-line note %j', (selection, expected, selectedBy) => {
     const env: NodeJS.ProcessEnv = { ...selection }
     expect(buildCompiler(false, env)).toEqual({ compiler: expected, description: `${describeCompiler(expected)}${selectedBy}` })
     expect(env.DSH_TYPESCRIPT_COMPILER).toBe(expected)
   })
 
-  it.each([false, true])('resolves no compiler for an unknown name or an experimental switch value other than 1 (cross-check %j)', (crossCheck) => {
+  it.each([false, true])('resolves no compiler for an unknown name or a legacy switch value other than 1 (cross-check %j)', (crossCheck) => {
     expect(() => buildCompiler(crossCheck, { DSH_TYPESCRIPT_COMPILER: 'ts6' })).toThrow('names no compiler')
-    const misconfigured: NodeJS.ProcessEnv = { DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: 'true', DSH_TYPESCRIPT_COMPILER: 'typescript6' }
-    expect(() => buildCompiler(crossCheck, misconfigured)).toThrow('DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER must be 1 when set, got "true"')
-    expect(misconfigured.DSH_TYPESCRIPT_COMPILER).toBe('typescript6')
+    const misconfigured: NodeJS.ProcessEnv = { DSH_LEGACY_TYPESCRIPT_COMPILER: 'true', DSH_TYPESCRIPT_COMPILER: 'typescript7' }
+    expect(() => buildCompiler(crossCheck, misconfigured)).toThrow('DSH_LEGACY_TYPESCRIPT_COMPILER must be 1 when set, got "true"')
+    expect(misconfigured.DSH_TYPESCRIPT_COMPILER).toBe('typescript7')
   })
 
   it.each([
@@ -177,7 +177,52 @@ describe('repository build steps', () => {
   })
 
   it('finishes Host and Desktop readers before Client compilation rewrites shared outputs', () => {
-    expect(graph(buildGates(root, 'artifacts', compiler))).toEqual(artifactGraph)
+    expect(graph(buildGates(root, 'artifacts', compiler, {}, false, false, 'linux'))).toEqual(artifactGraph)
+  })
+
+  it.each([
+    ['darwin', 'artifacts', {}],
+    ['win32', 'complete', { DSH_CLIENT_BUILD_PROFILE: 'official' }],
+    ['darwin', 'complete', { DSH_SKIP_CUA_HELPER_BUILD: '1' }],
+  ] as const)('prepares the %s helper selection in %s without an animator toolchain (%j)', (platform, scope, env) => {
+    expect(packageScripts('package.json')['build:native-cua']).toBe('tsx scripts/build-native-cua.ts')
+    const helpers = buildGates(root, scope, compiler, env, false, false, platform).filter(gate => gate.id === 'cua-helper')
+    expect(helpers).toMatchObject([{ displayCommand: 'pnpm run build:native-cua', needs: [], env }])
+  })
+
+  it.each([
+    ['darwin', 'artifacts'], ['darwin', 'complete'], ['win32', 'artifacts'], ['win32', 'complete'],
+  ] as const)('builds the Computer Use animator on %s in %s when its toolchain is installed', (platform, scope) => {
+    const scripts: string[] = []
+    const installed = animatorBuild(root, platform, (script) => { scripts.push(script); return { status: 0, stderr: '' } })
+    expect(installed).toEqual({ build: true })
+    expect(scripts).toEqual([resolve(root, 'packages/computer-use/cua-animations/native/build.mjs')])
+    const gates = buildGates(root, scope, compiler, {}, false, installed.build, platform)
+    expect(graph(gates)).toMatchObject({ ...artifactGraph, animator: [], 'cua-helper': [] })
+    expect(gates.find(gate => gate.id === 'animator')?.displayCommand)
+      .toBe('pnpm --dir packages/computer-use/cua-animations run build:native')
+  })
+
+  it.each(['check', 'typecheck'] as const)('omits both Computer Use steps from %s', (scope) => {
+    const ids = buildGates(root, scope, compiler, {}, false, true, 'darwin').map(gate => gate.id)
+    expect(ids).not.toContain('animator')
+    expect(ids).not.toContain('cua-helper')
+  })
+
+  it('skips the animator with a warning when its toolchain is not installed, and fails when the check itself fails', () => {
+    const missing = animatorBuild(root, 'win32', () => ({ status: 2, stderr: 'cua-animations: the .NET SDK is not installed\n' }))
+    expect(missing).toEqual({
+      build: false,
+      warning: 'build: skipping the Computer Use animator: cua-animations: the .NET SDK is not installed. Computer Use draws no window '
+        + 'border or pointer until `pnpm --dir packages/computer-use/cua-animations run build:native` builds it.',
+    })
+    expect(() => animatorBuild(root, 'darwin', () => ({ status: 1, stderr: 'Unknown option\n' })))
+      .toThrow('build: the Computer Use animator toolchain check failed (1): Unknown option')
+    expect(() => animatorBuild(root, 'darwin', () => ({ status: null, stderr: '' }))).toThrow('toolchain check failed (null)')
+  })
+
+  it('never checks for the animator toolchain on a platform without an animator', () => {
+    expect(animatorBuild(root, 'linux', () => { throw new Error('checked') })).toEqual({ build: false })
   })
 
   it('checks both aggregate programs without artifact predecessors', () => {
@@ -190,7 +235,7 @@ describe('repository build steps', () => {
   })
 
   it('starts each aggregate check after its own package compilation in the complete build', () => {
-    expect(graph(buildGates(root, 'complete', compiler))).toEqual({
+    expect(graph(buildGates(root, 'complete', compiler, {}, false, false, 'linux'))).toEqual({
       ...artifactGraph,
       'host-check': ['host-src'],
       'client-check': ['client-src'],

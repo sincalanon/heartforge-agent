@@ -5,6 +5,7 @@
  */
 
 import type {} from '@deepseek-ai/dsh-working-directory'
+import type {} from '@deepseek-ai/dsh-exec-host-policy'
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -20,6 +21,7 @@ import {
   renderSkillContent,
   SkillError,
   type SkillInvocationSource,
+  type SkillResourceBase,
   type SkillSummary,
   type SkillViewOptions,
 } from '@deepseek-ai/dsh-skill'
@@ -45,10 +47,18 @@ export interface SkillCatalogSource {
   readonly entries: readonly { readonly name: string; readonly description: string }[]
 }
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'skill-catalog': SkillCatalogSource
   }
+}
+
+/**
+ * One lookup's options, with the host-switch decision its filter and rendering both use.
+ * @property switchable - whether the agent's model can run tool calls on more than one machine.
+ */
+interface SkillLookup extends SkillViewOptions {
+  readonly switchable: boolean
 }
 
 /** Durable entry list mirroring the rendered catalog lines, for non-model consumers. */
@@ -92,17 +102,39 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   // Project skills come from the checkout the agent's tool calls target. The agent is its own scope
-  // key, so the lookup resolves the layered registry exactly as this agent's composition sees it.
-  const lookupFor = async (agent: Agent, signal: AbortSignal): Promise<SkillViewOptions> => {
-    const environment = ctx.workingDirectory.environment(agent.session)
-    return environment === undefined
-      ? { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
-      : { cwd: environment.cwd, environment: environment.id, signal, scope: agent }
+  // key, so the lookup resolves the layered registry exactly as this agent's composition sees it. The
+  // host-switch decision is taken once, so a list recorded while the lookup awaits changes neither the filter
+  // nor the rendered directory of its results.
+  const lookupFor = async (agent: Agent, signal: AbortSignal): Promise<SkillLookup> => {
+    const canSwitch = ctx.get('execHostPolicy')?.canSwitchHosts(agent.session)
+    // Without the service nothing reports a switch, so no host is treated as the agent's only machine.
+    const switchable = canSwitch === true
+    const hostIsOnlyMachine = canSwitch === false
+    const host = ctx.workingDirectory.host(agent.session)
+    if (host === undefined) return { cwd: await ctx.workingDirectory.ensure(agent, signal), switchable, signal, scope: agent }
+    return { cwd: host.cwd, host: host.id, hostIsOnlyMachine, switchable, signal, scope: agent }
+  }
+
+  // On an agent's only machine, a skill qualifies when its resources are in a directory on that host or at a URL,
+  // or when it has no resource base.
+  const usable = (lookup: SkillViewOptions, skill: SkillSummary): boolean => {
+    if (lookup.host === undefined || lookup.hostIsOnlyMachine !== true) return true
+    const base = skill.resourceBase
+    return base === undefined || base.kind === 'url' || (base.kind === 'directory' && base.host === lookup.host)
+  }
+
+  // A base directory names its host only while the agent's model can switch hosts; one without a host is on this machine.
+  const located = (base: SkillResourceBase | undefined, lookup: SkillLookup): { resourceBase?: SkillResourceBase } => {
+    if (base === undefined) return {}
+    if (base.kind !== 'directory') return { resourceBase: { ...base } }
+    const execHostPolicy = ctx.get('execHostPolicy')
+    if (!lookup.switchable || execHostPolicy === undefined) return { resourceBase: { kind: 'directory', path: base.path } }
+    return { resourceBase: { kind: 'directory', path: base.path, host: base.host ?? execHostPolicy.localAlias } }
   }
 
   const skillTool = defineTool({
     name: 'skill',
-    environment: 'independent',
+    host: 'independent',
     description: 'Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.',
     parameters: {
       name: { type: 'string', required: true, description: 'The exact skill name from the available skills list.' },
@@ -122,6 +154,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                 properties: {
                   kind: { type: 'string', required: true, const: 'directory' },
                   path: { type: 'string', required: true },
+                  host: { type: 'string' },
                 },
               },
               {
@@ -151,8 +184,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!isSkillName(args.name)) {
         throw new ToolArgsError([`invalid skill name "${args.name}"`])
       }
-      const lookup = exec.agent === undefined ? { signal: exec.signal } : await lookupFor(exec.agent, exec.signal)
-      const summary = (await ctx.skills.list(lookup)).find(skill => skill.name === args.name)
+      const lookup = exec.agent === undefined ? { signal: exec.signal, switchable: false } : await lookupFor(exec.agent, exec.signal)
+      const summary = (await ctx.skills.list(lookup)).find(skill => skill.name === args.name && usable(lookup, skill))
       if (!summary || excludedSkills.has(args.name)) {
         throw new SkillError(`skill "${args.name}" is unknown or no longer available`, 'SKILL_NOT_FOUND')
       }
@@ -160,7 +193,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         throw new SkillError(`skill "${args.name}" is not available for model invocation`, 'SKILL_NOT_MODEL_INVOCABLE')
       }
       const skill = await ctx.skills.get(args.name, lookup)
-      if (!skill) {
+      if (!skill || !usable(lookup, skill)) {
         throw new SkillError(`skill "${args.name}" is unknown or no longer available`, 'SKILL_NOT_FOUND')
       }
       if (!isModelInvocable(skill)) {
@@ -169,9 +202,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       return {
         name: skill.name,
         provider: skill.provider,
-        ...skill.resourceBase !== undefined ? {
-          resourceBase: { ...skill.resourceBase },
-        } : {},
+        ...located(skill.resourceBase, lookup),
         content: skill.content,
       }
     },
@@ -181,20 +212,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
   ctx.tools.register(skillTool)
 
-  // User-explicit skill invocation: a claimed user message whose first line
-  // starts with `/<name>` naming a user-invocable skill is a deterministic
-  // load gesture. The rendered body enters this step as injected
-  // instructions context appended after every other injection — background
-  // first (workspace rules, runtime policy, the catalog), the material the
-  // model must act on last, closest to its answer. Registration order makes
-  // that placement deterministic: this listener registers before the catalog
-  // listener, so the waterfall hands it the catalog-bearing list to extend.
-  // Only `source.kind === 'user'` messages are scanned — external text
-  // cannot forge the gesture — and a token naming no user-invocable skill
-  // stays ordinary prose (the command registry is a different closed
-  // namespace, resolved client-side before a line ever becomes a prompt).
-  // This is the only entry point for `disable-model-invocation` skills; the
-  // catalog and the `skill` tool below never see them.
+  // Only direct user messages can invoke a skill with a leading /name, including skills hidden from
+  // the model. Register before the catalog listener so the returning waterfall appends the requested
+  // instructions after the catalog. Leave unknown tokens untouched.
   ctx.on('agent/pre-step', async (
     { agent, messages, signal },
     next,
@@ -213,10 +233,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       // gesture was never a claim this boundary recognizes. The check sits
       // on the loaded definition — the single lookup that produces what is
       // actually injected.
-      if (skill === undefined || !isUserInvocable(skill)) continue
+      if (skill === undefined || !isUserInvocable(skill) || !usable(lookup, skill)) continue
       const source: SkillInvocationSource = { kind: 'skill-invocation', name, form: 'instructions' }
       injections.push(createUserMessage({
-        content: [{ type: 'text', text: renderSkillContent(skill) }],
+        content: [{ type: 'text', text: renderSkillContent({ ...skill, ...located(skill.resourceBase, lookup) }) }],
         source,
       }))
     }
@@ -234,9 +254,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     const decision = await next()
     if (decision.kind === 'reject') return decision
     signal.throwIfAborted()
-    const snapshot = await ctx.skills.snapshot(await lookupFor(agent, signal))
+    const lookup = await lookupFor(agent, signal)
+    const snapshot = await ctx.skills.snapshot(lookup)
     signal.throwIfAborted()
-    const skills = snapshot.skills.filter(skill => isModelInvocable(skill) && !excludedSkills.has(skill.name))
+    const skills = snapshot.skills.filter(skill => isModelInvocable(skill) && !excludedSkills.has(skill.name) && usable(lookup, skill))
     const entries = catalogSourceEntries(skills, catalogDescriptionMaxLength)
     const incomplete = !snapshot.complete
     const digest = digestCatalogEntries(entries, incomplete)
@@ -365,15 +386,8 @@ function digestCatalogEntries(entries: SkillCatalogSource['entries'], incomplete
 }
 
 /**
- * Entries of one durable catalog message, or undefined when the record is not a
- * usable catalog.
- *
- * `agent.session.snapshotEvents()` may contain a resumed, forked, or externally written seed,
- * and seed validation only guarantees a source object with a non-empty `kind`;
- * no per-kind field is checked there. An unreadable record is therefore treated
- * as "not this plugin's catalog" — the posture the replaced content digest had —
- * rather than throwing inside the step listener, which would fail every
- * subsequent turn of that session.
+ * Seed validation checks the source kind but cannot guarantee catalog fields. Ignore unusable records
+ * so a malformed seed cannot block every later turn.
  */
 function readCatalogEntries(source: unknown): SkillCatalogSource['entries'] | undefined {
   const entries = (source as { entries?: unknown }).entries

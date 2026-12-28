@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { type ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { scopeOf } from '@deepseek-ai/dsh-scope'
 import { type SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
@@ -81,7 +81,7 @@ async function setup(script: ConstructorParameters<typeof MockAdapter>[0], enabl
   roots.push(storageRoot)
   await ctx.plugin(JsonlSessionPersistence, { root: storageRoot })
   await ctx.plugin(TestSessionQuery)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(SubagentService)
   await ctx.plugin(ToolSubagentControl)
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
@@ -90,7 +90,7 @@ async function setup(script: ConstructorParameters<typeof MockAdapter>[0], enabl
   const fiber = await ctx.plugin(toolTeam)
   const adapter = new MockAdapter(script)
   ctx.llm.registerAdapter(['mock'], adapter)
-  const lead = await ctx.agentLoop.create(brandString<SessionId>('tool-team-lead'), { provider: 'mock', model: 'mock' })
+  const lead = await createTestAgent(ctx, brandString<SessionId>('tool-team-lead'), { provider: 'mock', model: 'mock' })
   if (enabled) await ctx.agentTeams.setEnabled(lead, true)
   return { ctx, lead, fiber, adapter }
 }
@@ -254,7 +254,7 @@ describe('dsh-tool-team', () => {
     const leadAssembly = await assembly(ctx, lead)
     expect(teamTools(leadAssembly)).toEqual(TEAM_TOOLS)
     const teamTool = (name: string) => ctx.tools.get(name, scopeOf(lead.ctx))
-    expect(TEAM_TOOLS.map(name => teamTool(name)?.environment)).toEqual(TEAM_TOOLS.map(() => 'independent'))
+    expect(TEAM_TOOLS.map(name => teamTool(name)?.host)).toEqual(TEAM_TOOLS.map(() => 'independent'))
     expect(teamTool('team_task_get')?.isConcurrencySafe?.({ task_id: '1' })).toBe(true)
     expect(teamTool('team_task_list')?.isConcurrencySafe?.({})).toBe(true)
     for (const name of ['team_task_create', 'team_task_update']) {
@@ -317,11 +317,12 @@ describe('dsh-tool-team', () => {
     const { ctx, lead, adapter } = await setup([textResponse('parent answer'), textResponse('fork answer')])
     await runTurn(lead, 'Parent task')
     const seed = lead.session.snapshotEvents()
-    const handle = await ctx.agents.create({
-      sessionId: brandString<SessionId>('ordinary-team-fork'),
-      seed,
-      inheritedEventCount: SessionLogOffset(seed.length),
-      meta: { parentSession: lead.id, isSeeded: true },
+    const data = await ctx.sessionData.create(
+      brandString<SessionId>('ordinary-team-fork'),
+      { parentSession: lead.id, isSeeded: true },
+      { seed, inheritedEventCount: SessionLogOffset(seed.length), signal: SIGNAL },
+    )
+    const handle = await ctx.agents.createFromData(data, {
       agentOptions: { provider: 'mock', model: 'mock' },
       signal: SIGNAL,
     })
@@ -365,11 +366,12 @@ describe('dsh-tool-team', () => {
     await waitNoAgent(ctx, teammateId)
     await using persisted = await ctx.sessionPersistence.open(teammateId, 'read')
     const { events: seed } = await persisted.read()
-    const handle = await ctx.agents.create({
-      sessionId: brandString<SessionId>('fork-from-teammate'),
-      seed,
-      inheritedEventCount: SessionLogOffset(seed.length),
-      meta: { parentSession: teammateId, isSeeded: true },
+    const data = await ctx.sessionData.create(
+      brandString<SessionId>('fork-from-teammate'),
+      { parentSession: teammateId, isSeeded: true },
+      { seed, inheritedEventCount: SessionLogOffset(seed.length), signal: SIGNAL },
+    )
+    const handle = await ctx.agents.createFromData(data, {
       agentOptions: { provider: 'mock', model: 'mock' },
       signal: SIGNAL,
     })
